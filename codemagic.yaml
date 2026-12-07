@@ -1,0 +1,40 @@
+workflows:
+  ios-unsigned:
+    name: iOS Unsigned Build
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Build unsigned IPA
+        script: |
+          set -e
+          xcodebuild \
+            -project BLRiOSClient.xcodeproj \
+            -scheme BLRiOSClient \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            ENABLE_DEBUG_DYLIB=NO \
+            SWIFT_ENABLE_DEBUG_DYLIB=NO \
+            build
+          APP_PATH=$(find DerivedData/Build/Products/Release-iphoneos -type d -name BLRiOSClient.app -print -quit)
+          if [ -z "$APP_PATH" ]; then
+            echo "BLRiOSClient.app not found"
+            exit 1
+          fi
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/BLRiOSClient.app
+          cd build
+          zip -qr BLRiOSClient.ipa Payload
+          ls -lh BLRiOSClient.ipa
+    publishing:
+      email:
+        recipients:
+          - g3ey.com@live.cn
+        notify: true
+      artifacts:
+        - build/BLRiOSClient.ipa
