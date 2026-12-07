@@ -26,24 +26,41 @@ struct GameWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard stage == .bootstrap else { return }
-            stage = .game
+            switch stage {
+            case .bootstrap:
+                stage = .game
 
-            let script = """
-            (function () {
-              try {
-                localStorage.setItem('devuid', \(escape(session.uid)));
-                localStorage.setItem('SDK_UID', \(escape(session.uid)));
-                localStorage.setItem('dev_check_name', \(escape(session.username)));
-                localStorage.setItem('dev_check_pwd', \(escape(session.password.isEmpty ? "1" : session.password)));
-              } catch (e) {}
-            })();
-            """
+                let script = """
+                (function () {
+                  try {
+                    localStorage.setItem('devuid', \(escape(session.uid)));
+                    localStorage.setItem('SDK_UID', \(escape(session.uid)));
+                    localStorage.setItem('dev_check_name', \(escape(session.username)));
+                    localStorage.setItem('dev_check_pwd', \(escape(session.password.isEmpty ? "1" : session.password)));
+                  } catch (e) {}
+                })();
+                """
 
-            webView.evaluateJavaScript(script) { _, _ in
-                DispatchQueue.main.async {
-                    webView.load(URLRequest(url: Coordinator.gameURL()))
+                webView.evaluateJavaScript(script) { _, _ in
+                    DispatchQueue.main.async {
+                        webView.load(URLRequest(url: Coordinator.gameURL()))
+                    }
                 }
+            case .game:
+                let script = """
+                (function () {
+                  function optimizePerformance() {
+                    try {
+                      if (window.cc && cc.game && cc.game.setFrameRate) cc.game.setFrameRate(30);
+                      if (window.cc && cc.view && cc.view.enableRetina) cc.view.enableRetina(false);
+                    } catch (e) {}
+                  }
+                  optimizePerformance();
+                  setTimeout(optimizePerformance, 1000);
+                  setTimeout(optimizePerformance, 3000);
+                })();
+                """
+                webView.evaluateJavaScript(script, completionHandler: nil)
             }
         }
 
