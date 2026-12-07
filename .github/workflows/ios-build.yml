@@ -20,17 +20,19 @@ jobs:
           xcodebuild \
             -project BLRiOSClient.xcodeproj \
             -scheme BLRiOSClient \
-            -configuration Debug \
+            -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath DerivedData \
             CODE_SIGNING_ALLOWED=NO \
+            ENABLE_DEBUG_DYLIB=NO \
+            SWIFT_ENABLE_DEBUG_DYLIB=NO \
             build
 
       - name: Package IPA
         run: |
           set -e
-          APP_PATH=$(find DerivedData/Build/Products -type d -name BLRiOSClient.app -print -quit)
+          APP_PATH=$(find DerivedData/Build/Products/Release-iphoneos -type d -name BLRiOSClient.app -print -quit)
           if [ -z "$APP_PATH" ]; then
             echo "BLRiOSClient.app not found"
             exit 1
