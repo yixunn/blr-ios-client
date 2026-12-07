@@ -47,6 +47,12 @@ struct GameWebView: UIViewRepresentable {
             }
         }
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DispatchQueue.main.async {
+                webView.reload()
+            }
+        }
+
         static func gameURL() -> URL {
             var components = URLComponents(string: "http://106.53.4.243:81/index.html")!
             components.queryItems = [
@@ -63,6 +69,8 @@ struct GameWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.processPool = Self.sharedProcessPool
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
@@ -76,6 +84,8 @@ struct GameWebView: UIViewRepresentable {
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         return webView
     }
+
+    static let sharedProcessPool = WKProcessPool()
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         guard context.coordinator.stage == .bootstrap, webView.url == nil else { return }
