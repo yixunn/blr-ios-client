@@ -37,7 +37,7 @@ struct GameWebView: UIViewRepresentable {
         """
         let script = WKUserScript(source: credentialScript,
                                   injectionTime: .atDocumentStart,
-                                  forMainFrameOnly: false)
+                                  forMainFrameOnly: true)
         configuration.userContentController.addUserScript(script)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
