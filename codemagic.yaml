@@ -31,10 +31,12 @@ workflows:
           cd build
           zip -qr BLRiOSClient.ipa Payload
           ls -lh BLRiOSClient.ipa
+    artifacts:
+      - build/BLRiOSClient.ipa
     publishing:
       email:
         recipients:
           - g3ey.com@live.cn
-        notify: true
-      artifacts:
-        - build/BLRiOSClient.ipa
+        notify:
+          success: true
+          failure: true
