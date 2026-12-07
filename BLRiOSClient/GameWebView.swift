@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 struct AuthSession: Identifiable {
@@ -11,36 +12,62 @@ struct AuthSession: Identifiable {
 struct GameWebView: UIViewRepresentable {
     let session: AuthSession
 
-    final class Coordinator {
-        var didLoad = false
+    enum Stage {
+        case bootstrap
+        case game
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let session: AuthSession
+        var stage: Stage = .bootstrap
+
+        init(session: AuthSession) {
+            self.session = session
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard stage == .bootstrap else { return }
+            stage = .game
+
+            let script = """
+            (function () {
+              try {
+                localStorage.setItem('devuid', \(escape(session.uid)));
+                localStorage.setItem('SDK_UID', \(escape(session.uid)));
+                localStorage.setItem('dev_check_name', \(escape(session.username)));
+                localStorage.setItem('dev_check_pwd', \(escape(session.password.isEmpty ? "1" : session.password)));
+              } catch (e) {}
+            })();
+            """
+
+            webView.evaluateJavaScript(script) { _, _ in
+                DispatchQueue.main.async {
+                    webView.load(URLRequest(url: Coordinator.gameURL()))
+                }
+            }
+        }
+
+        static func gameURL() -> URL {
+            var components = URLComponents(string: "http://106.53.4.243:81/index.html")!
+            components.queryItems = [
+                URLQueryItem(name: "client", value: "20260907-3"),
+                URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970 * 1000)))
+            ]
+            return components.url!
+        }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(session: session)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
-        let credentialScript = """
-        (function () {
-          try {
-            localStorage.setItem('devuid', \(js(session.uid)));
-            localStorage.setItem('SDK_UID', \(js(session.uid)));
-            localStorage.setItem('dev_check_name', \(js(session.username)));
-            localStorage.setItem('dev_check_pwd', \(js(session.password.isEmpty ? "1" : session.password)));
-          } catch (e) {}
-        })();
-        """
-        let script = WKUserScript(source: credentialScript,
-                                  injectionTime: .atDocumentStart,
-                                  forMainFrameOnly: true)
-        configuration.userContentController.addUserScript(script)
-
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
         webView.backgroundColor = .black
         webView.isOpaque = true
         webView.scrollView.isScrollEnabled = false
@@ -49,22 +76,18 @@ struct GameWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        guard !context.coordinator.didLoad else { return }
-        context.coordinator.didLoad = true
-
-        var components = URLComponents(string: "http://106.53.4.243:81/index.html")!
-        components.queryItems = [
-            URLQueryItem(name: "client", value: "20260907-3"),
-            URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970 * 1000)))
-        ]
-        webView.load(URLRequest(url: components.url!))
+        guard context.coordinator.stage == .bootstrap, webView.url == nil else { return }
+        webView.loadHTMLString(
+            "<!doctype html><html><body></body></html>",
+            baseURL: URL(string: "http://106.53.4.243:81/")!
+        )
     }
+}
 
-    private func js(_ value: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: value, options: []),
-              let text = String(data: data, encoding: .utf8) else {
-            return "\"\""
-        }
-        return text
+private func escape(_ value: String) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
+          let text = String(data: data, encoding: .utf8) else {
+        return "\"\""
     }
+    return text
 }
