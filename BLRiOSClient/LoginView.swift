@@ -105,8 +105,10 @@ struct LoginView: View {
             }
         }
         .onAppear(perform: restore)
-        .fullScreenCover(item: $session) { activeSession in
-            GameHostView(session: activeSession)
+        .overlay {
+            if let activeSession = session {
+                GameHostView(session: activeSession)
+            }
         }
     }
 
