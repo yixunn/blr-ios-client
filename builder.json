@@ -1,0 +1,17 @@
+{
+  "project": "BLRiOSClient",
+  "platform": "ios",
+  "ios": {
+    "path": ".",
+    "scheme": "BLRiOSClient",
+    "configuration": "Debug",
+    "signing": false
+  },
+  "defaultProfile": "unsigned-debug",
+  "profiles": {
+    "unsigned-debug": {
+      "scheme": "BLRiOSClient",
+      "configuration": "Debug"
+    }
+  }
+}

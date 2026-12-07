@@ -1,0 +1,49 @@
+name: iOS Build
+
+on:
+  push:
+    branches:
+      - 'ios-build/*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build unsigned iOS app
+        run: |
+          set -e
+          xcodebuild \
+            -project BLRiOSClient.xcodeproj \
+            -scheme BLRiOSClient \
+            -configuration Debug \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          set -e
+          APP_PATH=$(find DerivedData/Build/Products -type d -name BLRiOSClient.app -print -quit)
+          if [ -z "$APP_PATH" ]; then
+            echo "BLRiOSClient.app not found"
+            exit 1
+          fi
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/BLRiOSClient.app
+          cd build
+          zip -qr BLRiOSClient.ipa Payload
+          ls -lh BLRiOSClient.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: build/BLRiOSClient.ipa
+          if-no-files-found: error
