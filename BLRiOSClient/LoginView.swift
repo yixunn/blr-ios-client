@@ -216,6 +216,10 @@ struct GameHostView: View {
         }
         .ignoresSafeArea(.all, edges: .all)
         .statusBar(hidden: true)
+        .overlay(alignment: .top) {
+            GameHUD()
+                .padding(.top, 6)
+        }
     }
 }
 
