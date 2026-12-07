@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-13
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -17,17 +17,7 @@ jobs:
       - name: Build unsigned iOS app
         run: |
           set -e
-          xcodebuild \
-            -project BLRiOSClient.xcodeproj \
-            -scheme BLRiOSClient \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            ENABLE_DEBUG_DYLIB=NO \
-            SWIFT_ENABLE_DEBUG_DYLIB=NO \
-            build
+          xcodebuild             -project BLRiOSClient.xcodeproj             -scheme BLRiOSClient             -configuration Release             -sdk iphoneos             -destination 'generic/platform=iOS'             -derivedDataPath DerivedData             CODE_SIGNING_ALLOWED=NO             ENABLE_DEBUG_DYLIB=NO             SWIFT_ENABLE_DEBUG_DYLIB=NO             build
 
       - name: Package IPA
         run: |
