@@ -10,7 +10,7 @@ struct AuthSession: Identifiable {
     let password: String
 }
 
-// MARK: - 运行观测（进程回收 / JS 错误 / 可用内存）
+// MARK: - 运行观测（进程回收 / JS 错误 / 可用内存 / 统一事件流水）
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
@@ -21,6 +21,8 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
+    // 统一事件流水：跳选区瞬间的判决书（KILL/RECOVER/NAV/SPA/UNLOAD/LOC/WS/JSERR）
+    @Published var events: [String] = []
 
     private var started = false
     private weak var currentWebView: WKWebView?
@@ -53,12 +55,23 @@ final class Telemetry: ObservableObject {
         }
     }
 
+    func recordEvent(_ text: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let line = formatter.string(from: Date()) + " " + text
+        DispatchQueue.main.async {
+            self.events.insert(line, at: 0)
+            if self.events.count > 6 { self.events.removeLast() }
+        }
+    }
+
     func recordKill() {
         killCount += 1
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         lastKillAt = formatter.string(from: Date())
         flashKill = true
+        recordEvent("KILL #\(killCount) 引擎被系统回收")
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.flashKill = false
         }
@@ -73,12 +86,33 @@ struct GameWebView: UIViewRepresentable {
         case game
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let session: AuthSession
         var stage: Stage = .bootstrap
+        // 进程被杀后置 true，下一次 main-frame 导航即"恢复加载"
+        var recovering = false
 
         init(session: AuthSession) {
             self.session = session
+        }
+
+        // 页面导航侦探：区分「游戏 JS 主动跳转」与「进程被杀后的恢复加载」
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if navigationAction.targetFrame?.isMainFrame ?? true {
+                let url = navigationAction.request.url?.absoluteString ?? "?"
+                if stage == .game {
+                    let kind = recovering ? "RECOVER" : "NAV"
+                    let short = url.count > 70 ? String(url.prefix(70)) + "…" : url
+                    Telemetry.shared.recordEvent("\(kind) \(short)")
+                    recovering = false
+                }
+            }
+            decisionHandler(.allow)
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "blr", let body = message.body as? String else { return }
+            Telemetry.shared.recordEvent(body)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -110,10 +144,14 @@ struct GameWebView: UIViewRepresentable {
                       try {
                         var m = (e && e.message) ? e.message : 'script error';
                         localStorage.setItem('blr_last_error', m.substring(0, 60) + ' @' + new Date().toLocaleTimeString());
+                        if (window.__blrEvent) window.__blrEvent('JSERR ' + m.substring(0, 50));
                       } catch (_) {}
                     }, true);
                     window.addEventListener('unhandledrejection', function () {
-                      try { localStorage.setItem('blr_last_error', 'promise rejection @' + new Date().toLocaleTimeString()); } catch (_) {}
+                      try {
+                        localStorage.setItem('blr_last_error', 'promise rejection @' + new Date().toLocaleTimeString());
+                        if (window.__blrEvent) window.__blrEvent('JSERR promise rejection');
+                      } catch (_) {}
                     });
                     function optimizePerformance() {
                       try {
@@ -140,6 +178,7 @@ struct GameWebView: UIViewRepresentable {
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             DispatchQueue.main.async {
+                self.recovering = true
                 Telemetry.shared.recordKill()
                 // 直接重载游戏入口：localStorage 持久化凭据仍在，游戏自动登录。
                 // 不用 reload() —— 避免 bootstrap 空壳页残留在导航栈导致的恢复失败。
@@ -173,21 +212,27 @@ struct GameWebView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
-        // WebSocket 断线监听：区分「进程被杀（红条）」与「服务器踢线/断连（WS close 1006/1000）」，
-        // 两者跳选区页的表现相同，靠 HUD 一眼分辨。
-        let wsScript = WKUserScript(
+        // 事件侦探脚本：WS 断连 / SPA 路由跳转 / 页面卸载 / href 变化，全部上报 HUD。
+        // 区分「进程被杀（KILL 红条）」「游戏主动跳转（SPA/LOC）」「服务器踢线（WS close）」。
+        let spyScript = WKUserScript(
             source: """
             (function () {
               try {
-                if (window.__blrWsHooked) return;
-                window.__blrWsHooked = true;
+                if (window.__blrSpyHooked) return;
+                window.__blrSpyHooked = true;
+                function blrEvent(text) {
+                  try { window.webkit.messageHandlers.blr.postMessage(text); } catch (e) {}
+                  try { localStorage.setItem('blr_events_log', text + ' @' + new Date().toLocaleTimeString()); } catch (e) {}
+                }
+                window.__blrEvent = blrEvent;
+                // WebSocket 断线
                 var OrigWS = window.WebSocket;
                 window.WebSocket = function (url, protocols) {
                   var ws = (protocols !== undefined) ? new OrigWS(url, protocols) : new OrigWS(url);
+                  var host = '';
+                  try { host = String(url).split('//')[1] || String(url); host = host.split('/')[0]; } catch (e) {}
                   ws.addEventListener('close', function (e) {
-                    try {
-                      localStorage.setItem('blr_ws_last_close', 'code=' + e.code + ' @' + new Date().toLocaleTimeString());
-                    } catch (_) {}
+                    blrEvent('WS c=' + e.code + ' ' + host.substring(0, 20));
                   });
                   return ws;
                 };
@@ -197,6 +242,31 @@ struct GameWebView: UIViewRepresentable {
                 window.WebSocket.CLOSING = OrigWS.CLOSING;
                 window.WebSocket.CLOSED = OrigWS.CLOSED;
                 Object.defineProperty(window.WebSocket, 'prototype', { value: OrigWS.prototype });
+                // SPA 内部路由（pushState/replaceState）
+                ['pushState', 'replaceState'].forEach(function (name) {
+                  var orig = history[name];
+                  history[name] = function () {
+                    try { blrEvent('SPA ' + String(arguments[2] || '').substring(0, 60)); } catch (e) {}
+                    return orig.apply(history, arguments);
+                  };
+                });
+                window.addEventListener('popstate', function () {
+                  blrEvent('SPA popstate ' + location.pathname);
+                });
+                // 页面即将卸载（location 赋值 / 刷新）
+                window.addEventListener('beforeunload', function () {
+                  blrEvent('UNLOAD 页面即将跳转');
+                });
+                // href 轮询兜底
+                var lastHref = location.href;
+                setInterval(function () {
+                  try {
+                    if (location.href !== lastHref) {
+                      lastHref = location.href;
+                      blrEvent('LOC ' + location.href.substring(0, 70));
+                    }
+                  } catch (e) {}
+                }, 800);
               } catch (e) {}
             })();
             """,
@@ -204,7 +274,8 @@ struct GameWebView: UIViewRepresentable {
             forMainFrameOnly: true
         )
         configuration.userContentController.addUserScript(dprScript)
-        configuration.userContentController.addUserScript(wsScript)
+        configuration.userContentController.addUserScript(spyScript)
+        configuration.userContentController.add(context.coordinator, name: "blr")
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -234,7 +305,7 @@ struct GameHUD: View {
     @ObservedObject var telemetry = Telemetry.shared
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
             if telemetry.flashKill {
                 Text("⚠ 游戏引擎被系统回收 · 已自动恢复 #\(telemetry.killCount) \(telemetry.lastKillAt)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -244,28 +315,33 @@ struct GameHUD: View {
                     .background(Color(hex: 0xC0392B).opacity(0.88))
                     .cornerRadius(8)
             }
-            Text(hudLine)
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundColor(Color.white.opacity(0.5))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+            // 事件流水：跳选区瞬间的判决书，最近 3 条
+            ForEach(Array(telemetry.events.prefix(3).enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundColor(eventColor(line))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.4))
+                    .cornerRadius(4)
+            }
+            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount)")
+                .font(.system(size: 8, design: .monospaced))
+                .foregroundColor(Color.white.opacity(0.45))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
                 .background(Color.black.opacity(0.35))
-                .cornerRadius(6)
+                .cornerRadius(4)
         }
         .allowsHitTesting(false)
     }
 
-    private var hudLine: String {
-        var parts: [String] = ["RAM \(telemetry.availMB)MB", "恢复\(telemetry.killCount)"]
-        if !telemetry.wsLastClose.isEmpty {
-            parts.append("WS:\(telemetry.wsLastClose)")
-        }
-        if !telemetry.lastJSError.isEmpty {
-            parts.append("JS:\(telemetry.lastJSError)")
-        } else {
-            parts.append("JS错0")
-        }
-        return parts.joined(separator: " · ")
+    private func eventColor(_ line: String) -> Color {
+        if line.contains("KILL") { return Color(hex: 0xE74C3C) }
+        if line.hasPrefix("WS ") { return Color(hex: 0xF39C12) }
+        if line.contains("JSERR") { return Color(hex: 0xE67E22) }
+        if line.hasPrefix("SPA") || line.hasPrefix("LOC") || line.hasPrefix("UNLOAD") { return Color(hex: 0x9B59B6) }
+        return Color.white.opacity(0.55)
     }
 }
 
