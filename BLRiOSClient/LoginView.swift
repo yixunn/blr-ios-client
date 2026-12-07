@@ -208,9 +208,14 @@ struct GameHostView: View {
     let session: AuthSession
 
     var body: some View {
-        GameWebView(session: session)
-            .ignoresSafeArea()
-            .statusBar(hidden: true)
+        ZStack {
+            Color.black.ignoresSafeArea()
+            GameWebView(session: session)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.all, edges: .all)
+        }
+        .ignoresSafeArea(.all, edges: .all)
+        .statusBar(hidden: true)
     }
 }
 
