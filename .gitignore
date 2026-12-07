@@ -1,0 +1,7 @@
+tools/builder.exe
+dist/
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.DS_Store
