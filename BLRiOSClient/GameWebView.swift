@@ -72,6 +72,8 @@ struct GameWebView: UIViewRepresentable {
         webView.isOpaque = true
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         return webView
     }
 
