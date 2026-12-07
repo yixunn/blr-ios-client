@@ -62,7 +62,7 @@ enum AuthService {
         ].joined(separator: "&")
         request.httpBody = Data(body.utf8)
 
-        let (data, response) = try await URLSession.shared.dataTask(with: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.badStatus(-1)
         }
