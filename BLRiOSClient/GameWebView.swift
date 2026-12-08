@@ -14,7 +14,7 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
-    static let diagnosticVersion = "autoreturn4"
+    static let diagnosticVersion = "autoreturn5"
     private let sessionID = UUID().uuidString
     private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
     private let logURL: URL
@@ -22,6 +22,12 @@ final class Telemetry: ObservableObject {
     private var samplePending = false
     private var generation = 0
     private var lastSample: [String: Any] = [:]
+    private(set) var recoveryDPRCeiling: Double?
+
+    private func rememberDPR(_ value: Double) {
+        guard value.isFinite, value > 0, value <= 4 else { return }
+        recoveryDPRCeiling = min(recoveryDPRCeiling ?? value, value)
+    }
     @Published var targetDPR = "未指定"
     @Published var canvasLabel = "尚无采样"
     @Published var logError = ""
@@ -78,6 +84,9 @@ final class Telemetry: ObservableObject {
         dprLabel = "待实测"
         canvasLabel = "待实测"
         targetDPR = target ?? "页面配置"
+        if let target = target, let value = Double(target.replacingOccurrences(of: "x", with: "")) {
+            rememberDPR(value)
+        }
     }
 
     func receive(_ packet: [String: Any], mainFrame: Bool) {
@@ -86,7 +95,7 @@ final class Telemetry: ObservableObject {
                        "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
                        "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
                        "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE",
-                       "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE"]
+                       "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_CONTEXT", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE"]
         guard allowed.contains(kind) else { return }
         let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
         var detail = packet.filter { fields.contains($0.key) }
@@ -94,7 +103,14 @@ final class Telemetry: ObservableObject {
         detail["mainFrame"] = mainFrame
         if kind == "SAMPLE", mainFrame {
             lastSample = detail
-            if let dpr = packet["dpr"] as? NSNumber { dprLabel = dpr.stringValue + "x" }
+            if let dpr = packet["dpr"] as? NSNumber {
+                dprLabel = dpr.stringValue + "x"
+                rememberDPR(dpr.doubleValue)
+            }
+            if let cocos = packet["cocos"] as? [String: Any], let dpr = cocos["dpr"] as? NSNumber {
+                rememberDPR(dpr.doubleValue)
+            }
+            if let stored = packet["stored"] as? String, let dpr = Double(stored) { rememberDPR(dpr) }
             if let requested = packet["requested"] as? String, !requested.isEmpty {
                 targetDPR = requested + "x"
             } else if let stored = packet["stored"] as? String, !stored.isEmpty {
@@ -175,7 +191,7 @@ final class Telemetry: ObservableObject {
                 var data = Data()
                 if FileManager.default.fileExists(atPath: previous.path) { data.append(try Data(contentsOf: previous)) }
                 data.append(try Data(contentsOf: self.logURL))
-                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag4-\(UUID().uuidString).jsonl")
+                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag5-\(UUID().uuidString).jsonl")
                 try data.write(to: output, options: .atomic)
                 DispatchQueue.main.async { completion(.success(output)) }
             } catch { DispatchQueue.main.async { completion(.failure(error)) } }
@@ -430,7 +446,12 @@ enum GameAutoReturn {
       var sdkRequested = false, listRequested = false, submitted = false, stopped = false;
       var seenAt = 0, authAt = 0, lastState = '';
       var targetServerId = '', targetServerName = '', lastObservedScene = null;
-      var lastSocketState = null, lastServerObservation = '', lastServerMatch = null, lastObserverError = '';
+      var lastSocketState = null, lastServerObservation = '', lastServerContext = '', lastServerMatch = null, lastObserverError = '';
+      function serverId(value) {
+        if (typeof value !== 'string' && typeof value !== 'number') return '';
+        var text = String(value);
+        return /^[1-9][0-9]{0,15}$/.test(text) ? text : '';
+      }
       var readinessTimer = null, observationTimer = null;
       function state(kind, message) {
         if (kind + message === lastState) return;
@@ -457,7 +478,9 @@ enum GameAutoReturn {
           var logicModule = requireModule && requireModule('GameLogic');
           var gameLogic = logicModule && logicModule.default;
           var serverMgr = gameLogic && gameLogic.ServerMgr;
-          var connected = serverMgr && typeof serverMgr.connected === 'boolean' ? serverMgr.connected : null;
+          var socket = serverMgr && serverMgr.socket;
+          var socketConnected = socket && socket.connected;
+          var connected = typeof socketConnected === 'boolean' ? socketConnected : null;
           var socketState = connected === null ? 'unavailable' : 'connected=' + connected;
           if (socketState !== lastSocketState) {
             lastSocketState = socketState;
@@ -469,20 +492,41 @@ enum GameAutoReturn {
           var playerModel = gameModel && gameModel.PlayerModel;
           var player = playerModel && playerModel.playerInfo;
           var playerInfo = player && player.scData && player.scData.info;
-          var actualServerId = player && player.servid != null ? String(player.servid) :
-            (playerInfo && playerInfo.servid != null ? String(playerInfo.servid) : '');
-          if (!/^[1-9][0-9]*$/.test(actualServerId)) actualServerId = '';
+          var actualServerId = serverId(player && player.servid) || serverId(playerInfo && playerInfo.servid);
+          var roleServerId = serverId(player && player.role_servid) || serverId(playerInfo && playerInfo.role_servid);
+          var servInfo = playerInfo && playerInfo.serv_info;
+          var mergedValue = servInfo && servInfo.is_merged;
+          var isMerged = mergedValue === true || mergedValue === 1 || mergedValue === '1';
+          var mergeList = servInfo && servInfo.merge_list;
+          var mergeIds = [], mergeTruncated = Array.isArray(mergeList) && mergeList.length > 128;
+          if (Array.isArray(mergeList)) {
+            for (var mergeIndex = 0; mergeIndex < Math.min(mergeList.length, 128); mergeIndex++) {
+              var mergeId = serverId(mergeList[mergeIndex]);
+              if (mergeId && mergeIds.indexOf(mergeId) < 0) mergeIds.push(mergeId);
+            }
+          }
           var actualServerName = player && player.server_name != null ? String(player.server_name) :
             (playerInfo && playerInfo.serv_info && playerInfo.serv_info.sname != null ? String(playerInfo.serv_info.sname) : '');
           actualServerName = actualServerName.replace(/[\r\n|]/g, '_').slice(0, 64);
-          var serverObservation = actualServerId || actualServerName;
+          var context = 'target=' + targetServerId + ' actual=' + (actualServerId || 'unknown') +
+            ' role=' + (roleServerId || 'unknown') + ' merged=' + isMerged +
+            ' mergeIds=' + mergeIds.join(',') + ' truncated=' + mergeTruncated;
+          if (context !== lastServerContext) {
+            lastServerContext = context;
+            report('AUTO_SERVER_CONTEXT', context);
+          }
+          var serverObservation = actualServerId + '|' + actualServerName;
           if (serverObservation && serverObservation !== lastServerObservation) {
             lastServerObservation = serverObservation;
             report('AUTO_SERVER_OBS', 'actualId=' + (actualServerId || 'unknown') +
               ' actualName=' + (actualServerName || 'unknown'));
           }
           var matches = null;
-          if (targetServerId && actualServerId) matches = targetServerId === actualServerId;
+          // A merge list alone proves group membership, not the selected original realm.
+          // Require the original-role realm and explicit membership of both realm IDs.
+          var mergeConfirmed = isMerged && !mergeTruncated && roleServerId === targetServerId &&
+            mergeIds.indexOf(targetServerId) >= 0 && mergeIds.indexOf(actualServerId) >= 0;
+          if (targetServerId && actualServerId) matches = targetServerId === actualServerId || mergeConfirmed;
           else if (targetServerName && actualServerName) matches = targetServerName === actualServerName;
           if (matches !== null && matches !== lastServerMatch) {
             lastServerMatch = matches;
@@ -490,7 +534,9 @@ enum GameAutoReturn {
               ' actual=' + (actualServerId || 'name-only'));
           }
           if (connected === true && matches === true) {
-            stop('AUTO_OBSERVE_DONE', 'connected=true target-server=matched scene=' + sceneName);
+            stop('AUTO_OBSERVE_DONE', 'connected=true target-server=matched via=' +
+              (actualServerId === targetServerId ? 'exact-id' : mergeConfirmed ? 'original-role-merge' : 'name-only') +
+              ' scene=' + sceneName);
           }
         } catch (error) {
           var errorType = String(error && error.name || 'Error').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'Error';
@@ -716,7 +762,7 @@ struct GameWebView: UIViewRepresentable {
                 self.recovering = true
                 Telemetry.shared.recordKill()
                 // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
-                let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount)
+                let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount, ceiling: Telemetry.shared.recoveryDPRCeiling)
                 Telemetry.shared.invalidateSample(target: dpr + "x")
                 Telemetry.shared.autoReturnLabel = "待命中"
                 Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x auto=1")
@@ -724,12 +770,15 @@ struct GameWebView: UIViewRepresentable {
             }
         }
 
-        // 自适应画质阶梯（原生侧传递，恢复 URL 参数直达，不再依赖被杀进程的 localStorage）：
-        // 第 1 次被杀 -> 1.5x；第 2 次 -> 1.25x；第 3 次起 -> 1.0x
-        static func dprForKillCount(_ count: Int) -> String {
-            if count <= 1 { return "1.5" }
-            if count == 2 { return "1.25" }
-            return "1"
+        // 阶梯只作为上限，不能提高本会话已观测或已请求的更低 DPR。
+        // 页面启动脚本再与持久值取最小值，覆盖首个采样前终止的情况。
+        static func dprForKillCount(_ count: Int, ceiling: Double? = nil) -> String {
+            let tier: Double = count <= 1 ? 1.5 : (count == 2 ? 1.25 : 1.0)
+            guard let ceiling = ceiling, ceiling.isFinite, ceiling > 0, ceiling <= 4 else {
+                return tier == 1 ? "1" : String(tier)
+            }
+            let selected = min(tier, ceiling)
+            return selected == 1 ? "1" : String(selected)
         }
 
         static func gameURL(dpr: String? = nil, autoReturn: Bool = false) -> URL {
@@ -760,10 +809,10 @@ struct GameWebView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
-        // dprScript：优先读恢复 URL 的 blr_dpr 参数（原生侧阶梯降档通道），
-        // 读到后写回 localStorage 持久化；无参数时回退 localStorage（默认 2）。
+        // dprScript：恢复 URL 与有效持久值取最小值，绝不提高已有更低 DPR。
+        // 存储读写失败不阻断 URL 限制；无有效值时保持默认 2。
         let dprScript = WKUserScript(
-            source: "try{var m=location.href.match(/[?&]blr_dpr=([\\d.]+)/);var d=m?parseFloat(m[1]):(parseFloat(localStorage.getItem('blr_dpr'))||2);if(d<2){try{localStorage.setItem('blr_dpr',String(d))}catch(e){}Object.defineProperty(window,'devicePixelRatio',{get:function(){return d;},configurable:true});}}catch(e){}",
+            source: "(function(){try{function valid(v){return typeof v==='number'&&isFinite(v)&&v>0&&v<=4;}var m=location.href.match(/[?&]blr_dpr=([^&#]+)/);var r=m?Number(m[1]):NaN;var s=NaN;try{s=Number(localStorage.getItem('blr_dpr'));}catch(e){}var d=valid(r)?r:2;if(valid(s))d=Math.min(d,s);if(d<2){try{localStorage.setItem('blr_dpr',String(d));}catch(e){}Object.defineProperty(window,'devicePixelRatio',{get:function(){return d;},configurable:true});}}catch(e){}})();",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
