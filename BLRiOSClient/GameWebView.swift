@@ -14,7 +14,7 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
-    static let diagnosticVersion = "diag3"
+    static let diagnosticVersion = "autoreturn1"
     private let sessionID = UUID().uuidString
     private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
     private let logURL: URL
@@ -82,7 +82,8 @@ final class Telemetry: ObservableObject {
 
     func receive(_ packet: [String: Any], mainFrame: Bool) {
         guard let kind = packet["kind"] as? String else { return }
-        let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR"]
+        let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR",
+                       "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR"]
         guard allowed.contains(kind) else { return }
         let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
         var detail = packet.filter { fields.contains($0.key) }
@@ -104,6 +105,10 @@ final class Telemetry: ObservableObject {
             persist(kind, detail: detail)
         } else if kind != "SAMPLE" {
             if kind == "PREJ" || kind == "JSERR" { lastJSError = Self.scrub(packet["message"] as? String ?? kind) }
+            if kind == "AUTO_ENTRY_READY" { autoReturnLabel = "已武装" }
+            if kind == "AUTO_ENTRY" { autoReturnLabel = "已命中" }
+            if kind == "AUTO_ENTRY_SKIP" { autoReturnLabel = "跳过" }
+            if kind == "AUTO_ENTRY_ERROR" { autoReturnLabel = "出错" }
             recordEvent(kind + " " + (packet["message"] as? String ?? ""), detail: detail)
         }
     }
@@ -170,6 +175,8 @@ final class Telemetry: ObservableObject {
     @Published var flashKill = false
     // Measured window.devicePixelRatio, not the stored configuration.
     @Published var dprLabel: String = "待实测"
+    // 恢复自动回服：待命 / 已武装 / 已命中 / 跳过 / 出错
+    @Published var autoReturnLabel: String = "待命"
     // 统一事件流水：跳选区瞬间的判决书（KILL/RECOVER/NAV/SPA/UNLOAD/LOC/WS/JSERR）
     @Published var events: [String] = []
 
@@ -333,6 +340,128 @@ enum GameDiagnosticProbe {
     """#
 }
 
+// MARK: - 恢复后自动回原区服
+// 游戏在 sdk/<channel>/servers（或 dev/servers）响应里读 auto_entry：
+//   auto_entry && !window.qq ? onLogin() : openScene(LoginScenes)
+// 区服本身来自 localStorage[<uid>_serverid]，进程被杀不会丢。
+// 因此仅在恢复加载（blr_auto=1）时把该响应的 auto_entry 置真，
+// 让游戏自己走“已登录 + 上次区服 + 自动进入”的原生链路，不停在选区页。
+enum GameAutoReturn {
+    static let script = #"""
+    (function () {
+      'use strict';
+      if (window.__blrAutoReturnInstalled) return;
+      window.__blrAutoReturnInstalled = true;
+      function armed() {
+        try { return new URL(location.href).searchParams.get('blr_auto') === '1'; }
+        catch (_) { return false; }
+      }
+      if (!armed()) return;
+      function safeURL(value) {
+        try {
+          var u = new URL(String(value || ''), location.href);
+          u.search = ''; u.hash = ''; u.username = ''; u.password = '';
+          return u.href.slice(0, 512);
+        } catch (_) { return '[invalid URL]'; }
+      }
+      function report(kind, message) {
+        try {
+          window.webkit.messageHandlers.blr.postMessage({kind: kind, message: String(message).slice(0, 512),
+            at: new Date().toISOString(), page: safeURL(location.href)});
+        } catch (_) {}
+      }
+      function isServersURL(value) {
+        var text = String(value || '');
+        return /\/servers?(?:[?#]|$)|\/dev\/servers(?:[?#]|$)/.test(text);
+      }
+      // Only rewrite a real server-list payload. Never invent one.
+      function patchPayload(data) {
+        if (!data || typeof data !== 'object') return null;
+        var candidates = [data, data.data];
+        var changed = false;
+        for (var i = 0; i < candidates.length; i++) {
+          var item = candidates[i];
+          if (!item || typeof item !== 'object') continue;
+          var list = item.serverlist || item.serverList || item.servers;
+          if (Array.isArray(list) && list.length > 0 && item.auto_entry !== true) {
+            item.auto_entry = true;
+            changed = true;
+          }
+        }
+        return changed ? data : null;
+      }
+      function applyPatch(xhr) {
+        if (xhr.__blrAutoEntryPatched) return;
+        if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 400) return;
+        if (!isServersURL(xhr.__blrURL)) return;
+        xhr.__blrAutoEntryPatched = true;
+        var kind = xhr.responseType || 'text';
+        var value = null, parsed = null, source = null;
+        try {
+          if (kind === 'json') {
+            value = xhr.response;
+            if (typeof value === 'string') { source = 'json-text'; parsed = JSON.parse(value); }
+            else if (value && typeof value === 'object') { source = 'json-object'; parsed = value; }
+          } else {
+            value = xhr.responseText;
+            if (value) { source = 'text'; parsed = JSON.parse(value); }
+          }
+          var patched = patchPayload(parsed);
+          if (!patched) {
+            report('AUTO_ENTRY_SKIP', 'server response unchanged ' + source);
+            return;
+          }
+          if (source === 'json-text' || source === 'text') {
+            var serialized = JSON.stringify(patched);
+            Object.defineProperty(xhr, 'responseText', {value: serialized, configurable: true});
+            if (kind === 'json') {
+              Object.defineProperty(xhr, 'response', {value: patched, configurable: true});
+            }
+          } else {
+            Object.defineProperty(xhr, 'response', {value: patched, configurable: true});
+          }
+          var count = patched.serverlist ? patched.serverlist.length : -1;
+          report('AUTO_ENTRY', 'forced auto_entry on ' + safeURL(xhr.__blrURL) + ' servers=' + count);
+          window.__blrAutoEntryHit = true;
+        } catch (error) {
+          report('AUTO_ENTRY_ERROR', String(error && error.message ? error.message : error));
+        }
+      }
+      function wrap(listener) {
+        if (typeof listener !== 'function') return listener;
+        return function () {
+          try { applyPatch(this); } catch (_) {}
+          return listener.apply(this, arguments);
+        };
+      }
+      var proto = XMLHttpRequest.prototype;
+      var origOpen = proto.open;
+      proto.open = function (method, url) {
+        try { this.__blrURL = String(url || ''); } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+      var desc = Object.getOwnPropertyDescriptor(proto, 'onreadystatechange');
+      if (desc && desc.set) {
+        Object.defineProperty(proto, 'onreadystatechange', {
+          configurable: true, enumerable: desc.enumerable || false,
+          get: function () { return this.__blrOnReadyStateChange || null; },
+          set: function (handler) { this.__blrOnReadyStateChange = wrap(handler); }
+        });
+      }
+      var origAdd = proto.addEventListener;
+      proto.addEventListener = function (type, listener) {
+        if (type === 'readystatechange' || type === 'load') {
+          var self = this;
+          var wrapped = wrap(function () { return listener.apply(self, arguments); });
+          return origAdd.apply(self, [type, wrapped].concat(Array.prototype.slice.call(arguments, 2)));
+        }
+        return origAdd.apply(this, arguments);
+      };
+      report('AUTO_ENTRY_READY', 'armed for recovery');
+    })();
+    """#
+}
+
 struct GameWebView: UIViewRepresentable {
     let session: AuthSession
 
@@ -447,8 +576,9 @@ struct GameWebView: UIViewRepresentable {
                 // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
                 let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount)
                 Telemetry.shared.invalidateSample(target: dpr + "x")
-                Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x")
-                webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr)))
+                Telemetry.shared.autoReturnLabel = "待命中"
+                Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x auto=1")
+                webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
             }
         }
 
@@ -460,7 +590,7 @@ struct GameWebView: UIViewRepresentable {
             return "1"
         }
 
-        static func gameURL(dpr: String? = nil) -> URL {
+        static func gameURL(dpr: String? = nil, autoReturn: Bool = false) -> URL {
             var components = URLComponents(string: "http://106.53.4.243:81/index.html")!
             var items = [
                 URLQueryItem(name: "client", value: "20260907-3"),
@@ -468,6 +598,9 @@ struct GameWebView: UIViewRepresentable {
             ]
             if let d = dpr {
                 items.append(URLQueryItem(name: "blr_dpr", value: d))
+            }
+            if autoReturn {
+                items.append(URLQueryItem(name: "blr_auto", value: "1"))
             }
             components.queryItems = items
             return components.url!
@@ -554,6 +687,9 @@ struct GameWebView: UIViewRepresentable {
         )
         configuration.userContentController.addUserScript(WKUserScript(
             source: GameDiagnosticProbe.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // 自动回服：仅在进程终止后的恢复 URL（blr_auto=1）中生效，首次冷启动完全不干预。
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: GameAutoReturn.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         configuration.userContentController.addUserScript(dprScript)
         configuration.userContentController.addUserScript(spyScript)
         configuration.userContentController.add(context.coordinator, name: "blr")
@@ -621,7 +757,7 @@ struct GameHUD: View {
                     .background(Color.black.opacity(0.4))
                     .cornerRadius(4)
             }
-            Text("diag3 · 宿主余量\(telemetry.availMB)MB · 终止\(telemetry.killCount) · 目标\(telemetry.targetDPR) / 实测\(telemetry.dprLabel) · 画布\(telemetry.canvasLabel)")
+            Text("autoreturn · 回服\(telemetry.autoReturnLabel) · 终止\(telemetry.killCount) · 目标\(telemetry.targetDPR) / 实测\(telemetry.dprLabel) · 画布\(telemetry.canvasLabel)")
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundColor(Color.white.opacity(0.45))
                 .padding(.horizontal, 6)
@@ -663,6 +799,7 @@ struct GameHUD: View {
         if line.contains("KILL") { return Color(hex: 0xE74C3C) }
         if line.hasPrefix("WS ") { return Color(hex: 0xF39C12) }
         if line.contains("JSERR") { return Color(hex: 0xE67E22) }
+        if line.contains("AUTO_ENTRY") { return Color(hex: 0x2ECC71) }
         if line.hasPrefix("SPA") || line.hasPrefix("LOC") || line.hasPrefix("UNLOAD") { return Color(hex: 0x9B59B6) }
         return Color.white.opacity(0.55)
     }
