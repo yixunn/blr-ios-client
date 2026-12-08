@@ -14,7 +14,7 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
-    static let diagnosticVersion = "autoreturn5"
+    static let diagnosticVersion = "autoreturn6"
     private let sessionID = UUID().uuidString
     private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
     private let logURL: URL
@@ -23,6 +23,49 @@ final class Telemetry: ObservableObject {
     private var generation = 0
     private var lastSample: [String: Any] = [:]
     private(set) var recoveryDPRCeiling: Double?
+    private var realmBaseline: [String: String]?
+    private var lastRealmComparison = ""
+    private var lastPressureAt: TimeInterval?
+    private var pressureCount = 0
+    private var lastThermalState: Int?
+
+    // A new authenticated game view starts a fresh baseline, even for the same account.
+    // Recovery reuses that view; no account identifier is retained by telemetry.
+    func beginGameSession() {
+        realmBaseline = nil
+        lastRealmComparison = ""
+        recoveryDPRCeiling = nil
+        lastSample = [:]
+        recordEvent("REALM_BASELINE_RESET account scope changed")
+    }
+
+    private func observeRealm(_ packet: [String: Any]) {
+        guard let realm = packet["realm"] as? [String: Any],
+              let actual = realm["actual"] as? String, actual != "unknown",
+              let role = realm["role"] as? String, role != "unknown",
+              let connected = realm["connected"] as? Bool, connected,
+              let scene = realm["scene"] as? String, scene == "scenes_main" else { return }
+        let isRecovery = realm["recovery"] as? Bool ?? true
+        if realmBaseline == nil, !isRecovery {
+            realmBaseline = ["actual": actual, "role": role,
+                             "selected": realm["selected"] as? String ?? "unknown",
+                             "requested": realm["requested"] as? String ?? "unknown"]
+            recordEvent("REALM_BASELINE cold-start realm only", detail: realmBaseline ?? [:])
+        } else if isRecovery, let baseline = realmBaseline {
+            let comparison = "same-actual=\(baseline["actual"] == actual) same-origin=\(baseline["role"] == role)"
+            if comparison != lastRealmComparison {
+                lastRealmComparison = comparison
+                recordEvent("REALM_BASELINE_COMPARE \(comparison) identity=unverified", detail: [
+                    "baseline": baseline, "currentActual": actual, "currentRole": role,
+                    "selected": realm["selected"] as? String ?? "unknown",
+                    "requested": realm["requested"] as? String ?? "unknown"
+                ])
+            }
+        } else if isRecovery, lastRealmComparison != "missing" {
+            lastRealmComparison = "missing"
+            recordEvent("REALM_BASELINE_MISSING cold-start realm was not captured; identity=unverified")
+        }
+    }
 
     private func rememberDPR(_ value: Double) {
         guard value.isFinite, value > 0, value <= 4 else { return }
@@ -43,9 +86,18 @@ final class Telemetry: ObservableObject {
         ])
         for name in [UIApplication.didReceiveMemoryWarningNotification,
                      UIApplication.didEnterBackgroundNotification,
-                     UIApplication.willEnterForegroundNotification] {
+                     UIApplication.willEnterForegroundNotification,
+                     ProcessInfo.thermalStateDidChangeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.recordEvent("NATIVE \(name.rawValue)")
+                guard let self = self else { return }
+                if name == UIApplication.didReceiveMemoryWarningNotification {
+                    self.pressureCount += 1
+                    self.lastPressureAt = ProcessInfo.processInfo.systemUptime
+                }
+                self.recordEvent("NATIVE \(name.rawValue)", detail: [
+                    "lastSample": self.lastSample, "pressureCount": self.pressureCount,
+                    "thermalState": ProcessInfo.processInfo.thermalState.rawValue
+                ])
             })
         }
     }
@@ -81,6 +133,7 @@ final class Telemetry: ObservableObject {
     func invalidateSample(target: String? = nil) {
         generation += 1
         samplePending = false
+        lastRealmComparison = ""
         dprLabel = "待实测"
         canvasLabel = "待实测"
         targetDPR = target ?? "页面配置"
@@ -95,9 +148,10 @@ final class Telemetry: ObservableObject {
                        "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
                        "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
                        "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE",
-                       "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_CONTEXT", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE"]
+                       "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_CONTEXT", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE",
+                       "ENTER_SERVER_PARAM", "ENTER_PROBE_READY", "ENTER_PROBE_ERROR"]
         guard allowed.contains(kind) else { return }
-        let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
+        let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError", "realm", "resources"]
         var detail = packet.filter { fields.contains($0.key) }
         if let data = try? JSONSerialization.data(withJSONObject: detail), data.count > 65536 { return }
         detail["mainFrame"] = mainFrame
@@ -107,9 +161,11 @@ final class Telemetry: ObservableObject {
                 dprLabel = dpr.stringValue + "x"
                 rememberDPR(dpr.doubleValue)
             }
-            if let cocos = packet["cocos"] as? [String: Any], let dpr = cocos["dpr"] as? NSNumber {
+            // eligibleDPR is null while Cocos frame/design dimensions are zero or invalid.
+            if let cocos = packet["cocos"] as? [String: Any], let dpr = cocos["eligibleDPR"] as? NSNumber {
                 rememberDPR(dpr.doubleValue)
             }
+            observeRealm(packet)
             if let stored = packet["stored"] as? String, let dpr = Double(stored) { rememberDPR(dpr) }
             if let requested = packet["requested"] as? String, !requested.isEmpty {
                 targetDPR = requested + "x"
@@ -191,7 +247,7 @@ final class Telemetry: ObservableObject {
                 var data = Data()
                 if FileManager.default.fileExists(atPath: previous.path) { data.append(try Data(contentsOf: previous)) }
                 data.append(try Data(contentsOf: self.logURL))
-                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag5-\(UUID().uuidString).jsonl")
+                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag6-\(UUID().uuidString).jsonl")
                 try data.write(to: output, options: .atomic)
                 DispatchQueue.main.async { completion(.success(output)) }
             } catch { DispatchQueue.main.async { completion(.failure(error)) } }
@@ -225,6 +281,11 @@ final class Telemetry: ObservableObject {
 
     private func poll() {
         availMB = Int(os_proc_available_memory() / 1_048_576)
+        let thermal = ProcessInfo.processInfo.thermalState.rawValue
+        if thermal != lastThermalState {
+            lastThermalState = thermal
+            recordEvent("THERMAL state=\(thermal)")
+        }
         guard let webView = currentWebView, !samplePending else { return }
         samplePending = true
         let expectedGeneration = generation
@@ -262,7 +323,12 @@ final class Telemetry: ObservableObject {
         formatter.dateFormat = "HH:mm:ss"
         lastKillAt = formatter.string(from: Date())
         flashKill = true
-        recordEvent("KILL #\(killCount) WebContent终止，原因未知", detail: ["lastSample": lastSample, "killCount": killCount])
+        var detail: [String: Any] = ["lastSample": lastSample, "killCount": killCount,
+            "pressureCount": pressureCount, "thermalState": ProcessInfo.processInfo.thermalState.rawValue]
+        if let pressureAt = lastPressureAt {
+            detail["secondsSinceMemoryWarning"] = max(0, ProcessInfo.processInfo.systemUptime - pressureAt)
+        }
+        recordEvent("KILL #\(killCount) WebContent终止，原因未知", detail: detail)
         // 画质降档不在这里做：进程已死，JS 上下文不存在，localStorage 写入无效。
         // 降档由 webViewWebContentProcessDidTerminate 里随恢复 URL 参数（blr_dpr）传递。
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -336,6 +402,97 @@ enum GameDiagnosticProbe {
       window.addEventListener('webglcontextrestored', function () { emit('WEBGL_RESTORED'); }, true);
       window.__blrSafeURL = safeURL;
       window.__blrSafeText = scrub;
+      function positive(value) { return typeof value === 'number' && isFinite(value) && value > 0; }
+      function realmId(value) {
+        return (typeof value === 'number' || typeof value === 'string') && /^[1-9][0-9]{0,15}$/.test(String(value)) ? String(value) : 'unknown';
+      }
+      function mergeValue(value) {
+        var type = value === null ? 'null' : typeof value;
+        var safe = type === 'boolean' ? String(value) :
+          (type === 'number' && isFinite(value) ? String(value).slice(0, 24) :
+          (type === 'string' && /^(0|1|true|false)$/.test(value) ? value : 'other'));
+        return {type: type, value: safe};
+      }
+      var requestedRealm = 'unknown', selectedRealm = 'unknown', enterInstalled = false, enterCount = 0;
+      window.__blrInstallEnterProbe = function () {
+        if (enterInstalled) return;
+        try {
+          var module = window.__require && window.__require('GameLogic');
+          var proxy = module && module.default && module.default.LoginProxy;
+          var original = proxy && proxy.sendGetWebSocketUrl;
+          if (typeof original !== 'function') return;
+          proxy.sendGetWebSocketUrl = function (options) {
+            try {
+              // Read only the outgoing realm ID. Never enumerate options or read identity/token fields.
+              var value = options && options.data && options.data.servid;
+              requestedRealm = value === -1 || value === '-1' ? '-1' : realmId(value);
+              if (enterCount++ < 10) emit('ENTER_SERVER_PARAM', {message: 'servid=' + requestedRealm});
+            } catch (_) {}
+            return original.apply(this, arguments);
+          };
+          enterInstalled = true;
+          emit('ENTER_PROBE_READY', {message: 'realm parameter only; arguments and callbacks preserved'});
+        } catch (_) { /* Probe failure must not change login behavior. */ }
+      };
+      function realmSnapshot(cc) {
+        var result = {selected: selectedRealm, requested: requestedRealm, scene: 'unknown',
+          actual: 'unknown', role: 'unknown', connected: null, recovery: new URL(location.href).searchParams.get('blr_auto') === '1'};
+        try {
+          window.__blrInstallEnterProbe();
+          var scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
+          result.scene = String(scene && scene.name || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+          // Bounded traversal; never retain a scene, component, role object, or asset reference.
+          var budget = 256;
+          function find(node, depth) {
+            if (!node || depth > 8 || budget-- <= 0) return null;
+            var view = node.getComponent && node.getComponent('LoginScenes');
+            if (view) return view;
+            var children = node.children || [];
+            for (var i = 0; i < children.length && budget > 0; i++) {
+              var found = find(children[i], depth + 1); if (found) return found;
+            }
+            return null;
+          }
+          var view = find(scene, 0), login = view && view.m_login;
+          if (login && login.loginData) selectedRealm = realmId(login.loginData.servid);
+          result.selected = selectedRealm; result.requested = requestedRealm;
+          var logic = window.__require && window.__require('GameLogic');
+          var socket = logic && logic.default && logic.default.ServerMgr && logic.default.ServerMgr.socket;
+          var connected = socket && socket.connected;
+          result.connected = typeof connected === 'boolean' ? connected : null;
+          var module = window.__require && window.__require('GameModel');
+          var player = module && module.default && module.default.PlayerModel && module.default.PlayerModel.playerInfo;
+          var info = player && player.scData && player.scData.info;
+          result.actual = realmId(player && player.servid);
+          if (result.actual === 'unknown') result.actual = realmId(info && info.servid);
+          result.role = realmId(player && player.role_servid);
+          if (result.role === 'unknown') result.role = realmId(info && info.role_servid);
+          var serv = info && info.serv_info, raw = serv && serv.is_merged, value = mergeValue(raw);
+          result.mergeType = value.type; result.mergeValue = value.value;
+          var ids = serv && serv.merge_list;
+          result.mergeIds = [];
+          result.mergeTruncated = Array.isArray(ids) && ids.length > 128;
+          if (Array.isArray(ids)) for (var i = 0; i < Math.min(ids.length, 128); i++) {
+            var id = realmId(ids[i]); if (id !== 'unknown') result.mergeIds.push(id);
+          }
+        } catch (_) { result.error = 'unavailable'; }
+        return result;
+      }
+      function resourceSnapshot(cc) {
+        var result = {};
+        function count(label, cache) {
+          try {
+            var value = cache && cache.count;
+            if (typeof value === 'number' && isFinite(value) && value >= 0 && value <= 10000000) result[label] = value;
+          } catch (_) { result[label] = null; }
+        }
+        try {
+          var manager = cc && cc.assetManager;
+          if (manager) { count('assets', manager.assets); count('files', manager.files); count('parsed', manager.parsed); }
+        } catch (_) { result.error = 'unavailable'; }
+        // Counts only: do not enumerate assets, allocate contexts, force GC, or release game resources.
+        return result;
+      }
       window.__blrSample = function () {
         try {
           var list = document.querySelectorAll('canvas'), canvases = [];
@@ -345,7 +502,7 @@ enum GameDiagnosticProbe {
               scaleX: rect.width ? c.width / rect.width : null,
               scaleY: rect.height ? c.height / rect.height : null});
           }
-          var cocos = {}, cc = window.cc;
+          var cocos = {eligibleDPR: null}, cc = window.cc;
           try {
             if (cc && cc.view) {
               if (typeof cc.view.getDevicePixelRatio === 'function') cocos.dpr = cc.view.getDevicePixelRatio();
@@ -357,10 +514,14 @@ enum GameDiagnosticProbe {
               }
             }
           } catch (error) { cocos.error = scrub(error.message); }
+          if (positive(cocos.dpr) && cocos.dpr <= 4 && cocos.frame && cocos.design &&
+              positive(cocos.frame.width) && positive(cocos.frame.height) &&
+              positive(cocos.design.width) && positive(cocos.design.height)) cocos.eligibleDPR = cocos.dpr;
           return packet('SAMPLE', {dpr: Number(window.devicePixelRatio),
             requested: String(new URL(location.href).searchParams.get('blr_dpr') || '').slice(0, 16),
             stored: storedDPR(), viewport: {width: innerWidth, height: innerHeight}, canvases: canvases,
-            cocos: cocos, ready: document.readyState, visibility: document.visibilityState});
+            cocos: cocos, realm: realmSnapshot(cc), resources: resourceSnapshot(cc),
+            ready: document.readyState, visibility: document.visibilityState});
         } catch (error) { return packet('PROBE_ERROR', {message: scrub(error.message)}); }
       };
       document.addEventListener('DOMContentLoaded', function () {
@@ -497,6 +658,10 @@ enum GameAutoReturn {
           var servInfo = playerInfo && playerInfo.serv_info;
           var mergedValue = servInfo && servInfo.is_merged;
           var isMerged = mergedValue === true || mergedValue === 1 || mergedValue === '1';
+          var mergedType = mergedValue === null ? 'null' : typeof mergedValue;
+          var mergedRaw = mergedType === 'boolean' ? String(mergedValue) :
+            (mergedType === 'number' && isFinite(mergedValue) ? String(mergedValue).slice(0, 24) :
+            (mergedType === 'string' && /^(0|1|true|false)$/.test(mergedValue) ? mergedValue : 'other'));
           var mergeList = servInfo && servInfo.merge_list;
           var mergeIds = [], mergeTruncated = Array.isArray(mergeList) && mergeList.length > 128;
           if (Array.isArray(mergeList)) {
@@ -510,7 +675,8 @@ enum GameAutoReturn {
           actualServerName = actualServerName.replace(/[\r\n|]/g, '_').slice(0, 64);
           var context = 'target=' + targetServerId + ' actual=' + (actualServerId || 'unknown') +
             ' role=' + (roleServerId || 'unknown') + ' merged=' + isMerged +
-            ' mergeIds=' + mergeIds.join(',') + ' truncated=' + mergeTruncated;
+            ' mergeType=' + mergedType + ' mergeValue=' + mergedRaw +
+            ' truncated=' + mergeTruncated + ' mergeIds=' + mergeIds.join(',');
           if (context !== lastServerContext) {
             lastServerContext = context;
             report('AUTO_SERVER_CONTEXT', context);
@@ -634,6 +800,7 @@ enum GameAutoReturn {
           observationTimer = setTimeout(function () {
             if (!stopped) stop('AUTO_TIMEOUT', 'submitted; connection or target server not confirmed');
           }, 60000);
+          if (typeof window.__blrInstallEnterProbe === 'function') window.__blrInstallEnterProbe();
           var result = view.onLogin();
           if (result && typeof result.catch === 'function') {
             result.catch(function () { stop('AUTO_FALLBACK_ERROR', 'login promise rejected'); });
@@ -803,6 +970,7 @@ struct GameWebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        Telemetry.shared.beginGameSession()
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.processPool = Self.sharedProcessPool
