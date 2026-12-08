@@ -14,7 +14,7 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
-    static let diagnosticVersion = "autoreturn1"
+    static let diagnosticVersion = "autoreturn3"
     private let sessionID = UUID().uuidString
     private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
     private let logURL: URL
@@ -84,7 +84,8 @@ final class Telemetry: ObservableObject {
         guard let kind = packet["kind"] as? String else { return }
         let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR",
                        "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
-                       "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR"]
+                       "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
+                       "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE"]
         guard allowed.contains(kind) else { return }
         let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
         var detail = packet.filter { fields.contains($0.key) }
@@ -110,8 +111,14 @@ final class Telemetry: ObservableObject {
             if kind == "AUTO_ENTRY" { autoReturnLabel = "已命中" }
             if kind == "AUTO_ENTRY_SKIP" { autoReturnLabel = "跳过" }
             if kind == "AUTO_ENTRY_ERROR" { autoReturnLabel = "出错" }
-            if kind == "AUTO_FALLBACK" { autoReturnLabel = "兜底进入" }
-            if kind == "AUTO_FALLBACK_ERROR" { autoReturnLabel = "兜底出错" }
+            if kind == "AUTO_FALLBACK" { autoReturnLabel = "已发起登录" }
+            if kind == "AUTO_FALLBACK_ERROR" { autoReturnLabel = "恢复出错" }
+            if kind == "AUTO_WAIT" { autoReturnLabel = "等待就绪" }
+            if kind == "AUTO_SDK_LOGIN" { autoReturnLabel = "认证中" }
+            if kind == "AUTO_SERVER_REFRESH" { autoReturnLabel = "获取区服" }
+            if kind == "AUTO_BLOCKED" { autoReturnLabel = "保留手动选择" }
+            if kind == "AUTO_TIMEOUT" { autoReturnLabel = "恢复超时" }
+            if kind == "AUTO_SCENE" { autoReturnLabel = "场景已切换" }
             if kind == "AUTO_ENTRY_HOOKS" && autoReturnLabel == "待命中" { autoReturnLabel = "钩子就绪" }
             recordEvent(kind + " " + (packet["message"] as? String ?? ""), detail: detail)
         }
@@ -345,11 +352,9 @@ enum GameDiagnosticProbe {
 }
 
 // MARK: - 恢复后自动回原区服
-// 游戏在 sdk/<channel>/servers（或 dev/servers）响应里读 auto_entry：
-//   auto_entry && !window.qq ? onLogin() : openScene(LoginScenes)
-// 区服本身来自 localStorage[<uid>_serverid]，进程被杀不会丢。
-// 因此仅在恢复加载（blr_auto=1）时把该响应的 auto_entry 置真，
-// 让游戏自己走“已登录 + 上次区服 + 自动进入”的原生链路，不停在选区页。
+// 仅恢复 URL 启用；保留 XHR 原生事件与响应，不强制 auto_entry。
+// 等待游戏真实 SDK 认证、区服数据与协议状态就绪，再按账号存储键选择原区服。
+// 发起登录与已连接分别记录；没有原区服时保留手动选择，不随机进推荐服。
 enum GameAutoReturn {
     static let script = #"""
     (function () {
@@ -378,137 +383,139 @@ enum GameAutoReturn {
         var text = String(value || '');
         return /\/servers?(?:[?#]|$)|\/dev\/servers(?:[?#]|$)/.test(text);
       }
-      // Only rewrite a real server-list payload. Never invent one.
-      function patchPayload(data) {
-        if (!data || typeof data !== 'object') return null;
-        var candidates = [data, data.data];
-        var changed = false;
-        for (var i = 0; i < candidates.length; i++) {
-          var item = candidates[i];
-          if (!item || typeof item !== 'object') continue;
-          var list = item.serverlist || item.serverList || item.servers;
-          if (Array.isArray(list) && list.length > 0 && item.auto_entry !== true) {
-            item.auto_entry = true;
-            changed = true;
-          }
-        }
-        return changed ? data : null;
-      }
-      function applyPatch(xhr) {
-        if (xhr.__blrAutoEntryPatched) return;
-        if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 400) return;
-        if (!isServersURL(xhr.__blrURL)) return;
-        xhr.__blrAutoEntryPatched = true;
-        var kind = xhr.responseType || 'text';
-        var value = null, parsed = null, source = null;
-        try {
-          if (kind === 'json') {
-            value = xhr.response;
-            if (typeof value === 'string') { source = 'json-text'; parsed = JSON.parse(value); }
-            else if (value && typeof value === 'object') { source = 'json-object'; parsed = value; }
-          } else {
-            value = xhr.responseText;
-            if (value) { source = 'text'; parsed = JSON.parse(value); }
-          }
-          var patched = patchPayload(parsed);
-          if (!patched) {
-            report('AUTO_ENTRY_SKIP', 'server response unchanged ' + source);
-            return;
-          }
-          if (source === 'json-text' || source === 'text') {
-            var serialized = JSON.stringify(patched);
-            Object.defineProperty(xhr, 'responseText', {value: serialized, configurable: true});
-            if (kind === 'json') {
-              Object.defineProperty(xhr, 'response', {value: patched, configurable: true});
-            }
-          } else {
-            Object.defineProperty(xhr, 'response', {value: patched, configurable: true});
-          }
-          var count = patched.serverlist ? patched.serverlist.length : -1;
-          report('AUTO_ENTRY', 'forced auto_entry on ' + safeURL(xhr.__blrURL) + ' servers=' + count);
-          window.__blrAutoEntryHit = true;
-        } catch (error) {
-          report('AUTO_ENTRY_ERROR', String(error && error.message ? error.message : error));
-        }
-      }
-      function wrap(listener) {
-        if (typeof listener !== 'function') return listener;
-        return function () {
-          try { applyPatch(this); } catch (_) {}
-          return listener.apply(this, arguments);
-        };
-      }
+      // Observe API requests only. Leave native event descriptors and response bodies intact.
       var proto = XMLHttpRequest.prototype;
       var origOpen = proto.open;
+      var origAdd = proto.addEventListener;
       var openCount = 0;
       proto.open = function (method, url) {
+        var result = origOpen.apply(this, arguments);
         try {
-          this.__blrURL = String(url || '');
-          if (openCount < 40) {
+          var clean = safeURL(url);
+          var api = !/\/(?:assets|src)\//i.test(new URL(String(url), location.href).pathname);
+          if (api && (openCount < 100 || isServersURL(clean))) {
             openCount++;
-            report('XHR_OPEN', String(method || 'GET').toUpperCase() + ' ' + safeURL(this.__blrURL));
+            report('XHR_OPEN', String(method || 'GET').toUpperCase() + ' ' + clean);
+          }
+          if (isServersURL(clean) && typeof origAdd === 'function') {
+            var xhr = this;
+            origAdd.call(xhr, 'loadend', function done() {
+              report('XHR_DONE', 'servers status=' + xhr.status + ' ' + clean);
+              xhr.removeEventListener('loadend', done);
+            });
           }
         } catch (_) {}
-        return origOpen.apply(this, arguments);
+        return result;
       };
-      var desc = Object.getOwnPropertyDescriptor(proto, 'onreadystatechange');
-      if (desc && desc.set) {
-        Object.defineProperty(proto, 'onreadystatechange', {
-          configurable: true, enumerable: desc.enumerable || false,
-          get: function () { return this.__blrOnReadyStateChange || null; },
-          set: function (handler) { this.__blrOnReadyStateChange = wrap(handler); }
-        });
-      }
-      var origAdd = proto.addEventListener;
-      proto.addEventListener = function (type, listener) {
-        if (type === 'readystatechange' || type === 'load') {
-          var self = this;
-          var wrapped = wrap(function () { return listener.apply(self, arguments); });
-          return origAdd.apply(self, [type, wrapped].concat(Array.prototype.slice.call(arguments, 2)));
-        }
-        return origAdd.apply(this, arguments);
-      };
-      report('AUTO_ENTRY_HOOKS', 'onreadystatechange=' + (desc && desc.set ? 'setter' : 'none') +
-        ' addEventListener=' + (typeof origAdd === 'function'));
+      report('AUTO_ENTRY_HOOKS', 'native-events=preserved response=unmodified');
 
-      // 兜底：若没有命中响应改写，但游戏仍落到登录/选区场景，
-      // 直接调用游戏自己的 getServerList()/onLogin()，仍由游戏按 <uid>_serverid 回原区服。
-      var fallbackTried = false;
+      var sdkRequested = false, listRequested = false, submitted = false, stopped = false;
+      var seenAt = 0, authAt = 0, lastState = '', submittedView = null;
+      function state(kind, message) {
+        if (kind + message === lastState) return;
+        lastState = kind + message;
+        report(kind, message);
+      }
+      function stop(kind, message) {
+        stopped = true;
+        clearInterval(fallbackTimer);
+        report(kind, message);
+      }
+      function findView(node, depth) {
+        if (!node || depth > 8) return null;
+        var view = node.getComponent && node.getComponent('LoginScenes');
+        if (view) return view;
+        var children = node.children || [];
+        for (var i = 0; i < children.length; i++) {
+          view = findView(children[i], depth + 1);
+          if (view) return view;
+        }
+        return null;
+      }
       var fallbackTimer = setInterval(function () {
-        if (fallbackTried || window.__blrAutoEntryHit) { clearInterval(fallbackTimer); return; }
+        if (stopped) return;
         try {
           var cc = window.cc;
           var scene = cc && cc.director && cc.director.getScene ? cc.director.getScene() : null;
-          if (!scene || !/login/i.test(String(scene.name || ''))) return;
-          var node = scene.children && scene.children[0];
-          var view = node && node.getComponent ? node.getComponent('LoginScenes') : null;
-          if (!view) return;
-          fallbackTried = true;
-          clearInterval(fallbackTimer);
-          try { if (view.p_togXieyi) view.p_togXieyi.isChecked = true; } catch (_) {}
-          try { view.m_sdkSuss = true; } catch (_) {}
-          var enter = function () {
-            try {
-              if (typeof view.onLogin !== 'function') return;
-              report('AUTO_FALLBACK', 'call LoginScenes.onLogin');
-              view.onLogin();
-            } catch (error) {
-              report('AUTO_FALLBACK_ERROR', String(error && error.message ? error.message : error));
+          if (!scene) return;
+          var view = findView(scene, 0);
+          if (submitted) {
+            if (!view || view !== submittedView) {
+              stop('AUTO_SCENE', 'left LoginScenes after submit; connection not asserted');
             }
-          };
-          if (view.m_login && view.m_login.serverData) {
-            setTimeout(enter, 300);
-          } else if (typeof view.getServerList === 'function') {
-            report('AUTO_FALLBACK', 'refresh server list before onLogin');
-            view.getServerList(function () { setTimeout(enter, 300); });
+            return;
+          }
+          if (!view) return;
+          if (!seenAt) seenAt = Date.now();
+          var model = view.m_login;
+          if (!model) { state('AUTO_WAIT', 'login model'); return; }
+          // Resolve the real channel. Do not manufacture SDK identity or consent.
+          var settings = window.__require && window.__require('GameSetting').default;
+          var channel = settings && settings.deviceInfo && settings.deviceInfo.channel;
+          if (!channel) { state('AUTO_WAIT', 'channel initialization'); return; }
+          var isDev = channel === 'dev';
+          if (!isDev && !(model.sdkuserdata && model.sdkuserdata.uid)) {
+            state('AUTO_WAIT', 'SDK authentication');
+            if (!sdkRequested && Date.now() - seenAt >= 5000 && typeof model.login === 'function') {
+              sdkRequested = true;
+              report('AUTO_SDK_LOGIN', 'request original SDK login once');
+              model.login();
+            }
+            return;
+          }
+          if (!authAt) authAt = Date.now();
+          var data = model.serverData;
+          if (!data || !Array.isArray(data.serverlist) || !data.serverlist.length) {
+            state('AUTO_WAIT', 'server list after authentication');
+            // VERIFY already schedules getServerList; allow it to finish before one refresh.
+            if (!listRequested && Date.now() - authAt >= 5000 && typeof view.getServerList === 'function') {
+              listRequested = true;
+              report('AUTO_SERVER_REFRESH', 'authenticated server-list refresh once');
+              var pending = view.getServerList();
+              if (pending && typeof pending.catch === 'function') {
+                pending.catch(function () { stop('AUTO_FALLBACK_ERROR', 'server refresh rejected'); });
+              }
+            }
+            return;
+          }
+          if (!isDev && !view.m_sdkSuss) { state('AUTO_WAIT', 'SDK verification flag'); return; }
+          if (channel !== 'htsdk' && !(view.p_togXieyi && view.p_togXieyi.isChecked)) {
+            state('AUTO_WAIT', 'existing agreement consent'); return;
+          }
+          if (view.p_nodeServerList && view.p_nodeServerList.active) {
+            stop('AUTO_BLOCKED', 'manual server selection active'); return;
+          }
+          var key = typeof model.getStorageKey === 'function' ? model.getStorageKey() : '';
+          var storage = cc.sys && cc.sys.localStorage;
+          var saved = key && storage ? storage.getItem(key + '_serverid') : null;
+          if (!saved || !/^[1-9][0-9]*$/.test(String(saved))) {
+            stop('AUTO_BLOCKED', 'no saved server for authenticated account'); return;
+          }
+          var target = null;
+          for (var i = 0; i < data.serverlist.length; i++) {
+            if (String(data.serverlist[i].servid) === String(saved)) target = data.serverlist[i];
+          }
+          if (!target) { stop('AUTO_BLOCKED', 'saved server absent from current list'); return; }
+          if (typeof view.onLogin !== 'function' || !view.p_btnLogin || !view.p_btnServer) {
+            state('AUTO_WAIT', 'login controls initialization'); return;
+          }
+          // auto_entry=true sends servid=-1. Use the verified exact saved server instead.
+          model.loginData = target;
+          data.auto_entry = false;
+          submitted = true;
+          submittedView = view;
+          report('AUTO_FALLBACK', 'submit saved server=' + String(target.servid));
+          var result = view.onLogin();
+          if (result && typeof result.catch === 'function') {
+            result.catch(function () { stop('AUTO_FALLBACK_ERROR', 'login promise rejected'); });
           }
         } catch (error) {
-          fallbackTried = true;
-          clearInterval(fallbackTimer);
-          report('AUTO_FALLBACK_ERROR', String(error && error.message ? error.message : error));
+          stop('AUTO_FALLBACK_ERROR', 'recovery exception type=' + String(error && error.name || 'Error'));
         }
       }, 500);
-      setTimeout(function () { clearInterval(fallbackTimer); }, 20000);
+      setTimeout(function () {
+        if (!stopped) stop('AUTO_TIMEOUT', submitted ? 'submitted; no confirmed scene transition' : 'readiness timeout');
+      }, 60000);
       report('AUTO_ENTRY_READY', 'armed for recovery');
     })();
     """#
