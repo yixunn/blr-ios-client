@@ -21,6 +21,8 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
+    // 当前画质档（devicePixelRatio），被杀后自动降档防连环杀
+    @Published var dprLabel: String = "2x"
     // 统一事件流水：跳选区瞬间的判决书（KILL/RECOVER/NAV/SPA/UNLOAD/LOC/WS/JSERR）
     @Published var events: [String] = []
 
@@ -39,6 +41,14 @@ final class Telemetry: ObservableObject {
     private func poll() {
         availMB = Int(os_proc_available_memory() / 1_048_576)
         guard let webView = currentWebView else { return }
+        webView.evaluateJavaScript("try{localStorage.getItem('blr_dpr')||'2'}catch(e){'2'}") { value, _ in
+            if let text = value as? String, !text.isEmpty {
+                DispatchQueue.main.async {
+                    let label = text + "x"
+                    if self.dprLabel != label { self.dprLabel = label }
+                }
+            }
+        }
         webView.evaluateJavaScript("try{localStorage.getItem('blr_last_error')||''}catch(e){''}") { value, _ in
             if let text = value as? String {
                 DispatchQueue.main.async {
@@ -72,6 +82,11 @@ final class Telemetry: ObservableObject {
         lastKillAt = formatter.string(from: Date())
         flashKill = true
         recordEvent("KILL #\(killCount) 引擎被系统回收")
+        // 自适应画质：被系统杀过一次后降 DPR（2 -> 1.5），显存/纹理压力减半防连环被杀。
+        // 恢复是整页重载，dprScript 每次文档启动时读取该值，下一次加载立即生效。
+        if let webView = currentWebView {
+            webView.evaluateJavaScript("try{localStorage.setItem('blr_dpr','1.5')}catch(e){}") { _, _ in }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.flashKill = false
         }
@@ -147,10 +162,12 @@ struct GameWebView: UIViewRepresentable {
                         if (window.__blrEvent) window.__blrEvent('JSERR ' + m.substring(0, 50));
                       } catch (_) {}
                     }, true);
-                    window.addEventListener('unhandledrejection', function () {
+                    window.addEventListener('unhandledrejection', function (e) {
                       try {
-                        localStorage.setItem('blr_last_error', 'promise rejection @' + new Date().toLocaleTimeString());
-                        if (window.__blrEvent) window.__blrEvent('JSERR promise rejection');
+                        var r = e && e.reason;
+                        var m = (r && r.message) ? r.message : (r ? String(r) : 'promise rejection');
+                        localStorage.setItem('blr_last_error', ('PREJ ' + m).substring(0, 60) + ' @' + new Date().toLocaleTimeString());
+                        if (window.__blrEvent) window.__blrEvent('JSERR PREJ ' + m.substring(0, 44));
                       } catch (_) {}
                     });
                     function optimizePerformance() {
@@ -208,7 +225,7 @@ struct GameWebView: UIViewRepresentable {
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let dprScript = WKUserScript(
-            source: "try{Object.defineProperty(window,'devicePixelRatio',{get:function(){return 2;},configurable:true});}catch(e){}",
+            source: "try{var d=parseFloat(localStorage.getItem('blr_dpr'))||2;if(d!==2)Object.defineProperty(window,'devicePixelRatio',{get:function(){return d;},configurable:true});}catch(e){}",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -325,7 +342,7 @@ struct GameHUD: View {
                     .background(Color.black.opacity(0.4))
                     .cornerRadius(4)
             }
-            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount)")
+            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount) · 画质\(telemetry.dprLabel)")
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundColor(Color.white.opacity(0.45))
                 .padding(.horizontal, 6)
