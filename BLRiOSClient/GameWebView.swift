@@ -83,7 +83,8 @@ final class Telemetry: ObservableObject {
     func receive(_ packet: [String: Any], mainFrame: Bool) {
         guard let kind = packet["kind"] as? String else { return }
         let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR",
-                       "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR"]
+                       "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
+                       "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR"]
         guard allowed.contains(kind) else { return }
         let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
         var detail = packet.filter { fields.contains($0.key) }
@@ -109,6 +110,9 @@ final class Telemetry: ObservableObject {
             if kind == "AUTO_ENTRY" { autoReturnLabel = "已命中" }
             if kind == "AUTO_ENTRY_SKIP" { autoReturnLabel = "跳过" }
             if kind == "AUTO_ENTRY_ERROR" { autoReturnLabel = "出错" }
+            if kind == "AUTO_FALLBACK" { autoReturnLabel = "兜底进入" }
+            if kind == "AUTO_FALLBACK_ERROR" { autoReturnLabel = "兜底出错" }
+            if kind == "AUTO_ENTRY_HOOKS" && autoReturnLabel == "待命中" { autoReturnLabel = "钩子就绪" }
             recordEvent(kind + " " + (packet["message"] as? String ?? ""), detail: detail)
         }
     }
@@ -436,8 +440,15 @@ enum GameAutoReturn {
       }
       var proto = XMLHttpRequest.prototype;
       var origOpen = proto.open;
+      var openCount = 0;
       proto.open = function (method, url) {
-        try { this.__blrURL = String(url || ''); } catch (_) {}
+        try {
+          this.__blrURL = String(url || '');
+          if (openCount < 40) {
+            openCount++;
+            report('XHR_OPEN', String(method || 'GET').toUpperCase() + ' ' + safeURL(this.__blrURL));
+          }
+        } catch (_) {}
         return origOpen.apply(this, arguments);
       };
       var desc = Object.getOwnPropertyDescriptor(proto, 'onreadystatechange');
@@ -457,6 +468,47 @@ enum GameAutoReturn {
         }
         return origAdd.apply(this, arguments);
       };
+      report('AUTO_ENTRY_HOOKS', 'onreadystatechange=' + (desc && desc.set ? 'setter' : 'none') +
+        ' addEventListener=' + (typeof origAdd === 'function'));
+
+      // 兜底：若没有命中响应改写，但游戏仍落到登录/选区场景，
+      // 直接调用游戏自己的 getServerList()/onLogin()，仍由游戏按 <uid>_serverid 回原区服。
+      var fallbackTried = false;
+      var fallbackTimer = setInterval(function () {
+        if (fallbackTried || window.__blrAutoEntryHit) { clearInterval(fallbackTimer); return; }
+        try {
+          var cc = window.cc;
+          var scene = cc && cc.director && cc.director.getScene ? cc.director.getScene() : null;
+          if (!scene || !/login/i.test(String(scene.name || ''))) return;
+          var node = scene.children && scene.children[0];
+          var view = node && node.getComponent ? node.getComponent('LoginScenes') : null;
+          if (!view) return;
+          fallbackTried = true;
+          clearInterval(fallbackTimer);
+          try { if (view.p_togXieyi) view.p_togXieyi.isChecked = true; } catch (_) {}
+          try { view.m_sdkSuss = true; } catch (_) {}
+          var enter = function () {
+            try {
+              if (typeof view.onLogin !== 'function') return;
+              report('AUTO_FALLBACK', 'call LoginScenes.onLogin');
+              view.onLogin();
+            } catch (error) {
+              report('AUTO_FALLBACK_ERROR', String(error && error.message ? error.message : error));
+            }
+          };
+          if (view.m_login && view.m_login.serverData) {
+            setTimeout(enter, 300);
+          } else if (typeof view.getServerList === 'function') {
+            report('AUTO_FALLBACK', 'refresh server list before onLogin');
+            view.getServerList(function () { setTimeout(enter, 300); });
+          }
+        } catch (error) {
+          fallbackTried = true;
+          clearInterval(fallbackTimer);
+          report('AUTO_FALLBACK_ERROR', String(error && error.message ? error.message : error));
+        }
+      }, 500);
+      setTimeout(function () { clearInterval(fallbackTimer); }, 20000);
       report('AUTO_ENTRY_READY', 'armed for recovery');
     })();
     """#
