@@ -14,6 +14,153 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
+    static let diagnosticVersion = "diag3"
+    private let sessionID = UUID().uuidString
+    private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
+    private let logURL: URL
+    private var observers: [NSObjectProtocol] = []
+    private var samplePending = false
+    private var generation = 0
+    private var lastSample: [String: Any] = [:]
+    @Published var targetDPR = "未指定"
+    @Published var canvasLabel = "尚无采样"
+    @Published var logError = ""
+
+    private init() {
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        logURL = directory.appendingPathComponent("blr-diagnostics.jsonl")
+        recordEvent("SESSION \(Self.diagnosticVersion)", detail: [
+            "ios": UIDevice.current.systemVersion,
+            "device": UIDevice.current.model,
+            "memoryNote": "nativeAvailableMB is the host app allocation headroom, not WebContent RSS",
+            "terminationNote": "WebKit delegate does not expose the termination reason"
+        ])
+        for name in [UIApplication.didReceiveMemoryWarningNotification,
+                     UIApplication.didEnterBackgroundNotification,
+                     UIApplication.willEnterForegroundNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.recordEvent("NATIVE \(name.rawValue)")
+            })
+        }
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    static func safeURL(_ url: URL?) -> String {
+        guard let url = url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "?" }
+        parts.query = nil
+        parts.fragment = nil
+        parts.user = nil
+        parts.password = nil
+        return String((parts.string ?? "?").prefix(1024))
+    }
+
+    private static func scrub(_ text: String) -> String {
+        var value = String(text.prefix(32768))
+        if let regex = try? NSRegularExpression(pattern: #"(?i)\b(?:https?|wss?)://[^\s<>\"']+"#) {
+            let matches = regex.matches(in: value, range: NSRange(location: 0, length: value.utf16.count))
+            for match in matches.reversed() {
+                if let range = Range(match.range, in: value) {
+                    let safe = Self.safeURL(URL(string: String(value[range])))
+                    value.replaceSubrange(range, with: safe)
+                }
+            }
+        }
+        value = value.replacingOccurrences(of: #"(?i)(password|pwd|token|authorization|devuid|SDK_UID)\s*[:=]\s*[^\s,;]+"#, with: "$1=[redacted]", options: .regularExpression)
+        return value
+    }
+
+    func invalidateSample(target: String? = nil) {
+        generation += 1
+        samplePending = false
+        dprLabel = "待实测"
+        canvasLabel = "待实测"
+        targetDPR = target ?? "页面配置"
+    }
+
+    func receive(_ packet: [String: Any], mainFrame: Bool) {
+        guard let kind = packet["kind"] as? String else { return }
+        let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR"]
+        guard allowed.contains(kind) else { return }
+        let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
+        var detail = packet.filter { fields.contains($0.key) }
+        if let data = try? JSONSerialization.data(withJSONObject: detail), data.count > 65536 { return }
+        detail["mainFrame"] = mainFrame
+        if kind == "SAMPLE", mainFrame {
+            lastSample = detail
+            if let dpr = packet["dpr"] as? NSNumber { dprLabel = dpr.stringValue + "x" }
+            if let requested = packet["requested"] as? String, !requested.isEmpty {
+                targetDPR = requested + "x"
+            } else if let stored = packet["stored"] as? String, !stored.isEmpty {
+                targetDPR = stored + "x"
+            }
+            if let canvases = packet["canvases"] as? [[String: Any]], let first = canvases.first {
+                let w = (first["width"] as? NSNumber)?.stringValue ?? "?"
+                let h = (first["height"] as? NSNumber)?.stringValue ?? "?"
+                canvasLabel = "\(w)×\(h)"
+            } else { canvasLabel = "无画布" }
+            persist(kind, detail: detail)
+        } else if kind != "SAMPLE" {
+            if kind == "PREJ" || kind == "JSERR" { lastJSError = Self.scrub(packet["message"] as? String ?? kind) }
+            recordEvent(kind + " " + (packet["message"] as? String ?? ""), detail: detail)
+        }
+    }
+
+    private func persist(_ event: String, detail: [String: Any]) {
+        // Scrub the serialized record so nested error stacks are covered too.
+        // Structured URL fields have already been stripped of queries by the probe.
+        func clean(_ value: Any) -> Any {
+            if let string = value as? String { return Self.scrub(string) }
+            if let dict = value as? [String: Any] { return dict.mapValues { clean($0) } }
+            if let array = value as? [Any] { return array.map { clean($0) } }
+            return value
+        }
+        let record: [String: Any] = ["version": Self.diagnosticVersion, "session": sessionID,
+            "at": ISO8601DateFormatter().string(from: Date()), "event": Self.scrub(event),
+            "nativeAvailableMB": Int(os_proc_available_memory() / 1_048_576), "detail": clean(detail)]
+        guard var data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else { return }
+        data.append(10)
+        logQueue.async {
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: self.logURL.path) {
+                    let attributes = try fm.attributesOfItem(atPath: self.logURL.path)
+                    if ((attributes[.size] as? NSNumber)?.intValue ?? 0) > 1_048_576 {
+                        let previous = self.logURL.deletingLastPathComponent().appendingPathComponent("blr-diagnostics.previous.jsonl")
+                        if fm.fileExists(atPath: previous.path) { try fm.removeItem(at: previous) }
+                        try fm.moveItem(at: self.logURL, to: previous)
+                    }
+                }
+                if !fm.fileExists(atPath: self.logURL.path) {
+                    try data.write(to: self.logURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } else {
+                    let file = try FileHandle(forWritingTo: self.logURL)
+                    defer { try? file.close() }
+                    try file.seekToEnd()
+                    try file.write(contentsOf: data)
+                }
+            } catch {
+                DispatchQueue.main.async { self.logError = "日志写入失败：\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    func exportLogs(completion: @escaping (Result<URL, Error>) -> Void) {
+        recordEvent("EXPORT")
+        logQueue.async {
+            do {
+                let previous = self.logURL.deletingLastPathComponent().appendingPathComponent("blr-diagnostics.previous.jsonl")
+                var data = Data()
+                if FileManager.default.fileExists(atPath: previous.path) { data.append(try Data(contentsOf: previous)) }
+                data.append(try Data(contentsOf: self.logURL))
+                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag3-\(UUID().uuidString).jsonl")
+                try data.write(to: output, options: .atomic)
+                DispatchQueue.main.async { completion(.success(output)) }
+            } catch { DispatchQueue.main.async { completion(.failure(error)) } }
+        }
+    }
 
     @Published var availMB: Int = -1
     @Published var killCount: Int = 0
@@ -21,8 +168,8 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
-    // 当前画质档（devicePixelRatio），被杀后自动降档防连环杀
-    @Published var dprLabel: String = "2x"
+    // Measured window.devicePixelRatio, not the stored configuration.
+    @Published var dprLabel: String = "待实测"
     // 统一事件流水：跳选区瞬间的判决书（KILL/RECOVER/NAV/SPA/UNLOAD/LOC/WS/JSERR）
     @Published var events: [String] = []
 
@@ -40,38 +187,34 @@ final class Telemetry: ObservableObject {
 
     private func poll() {
         availMB = Int(os_proc_available_memory() / 1_048_576)
-        guard let webView = currentWebView else { return }
-        webView.evaluateJavaScript("try{localStorage.getItem('blr_dpr')||'2'}catch(e){'2'}") { value, _ in
-            if let text = value as? String, !text.isEmpty {
-                DispatchQueue.main.async {
-                    let label = text + "x"
-                    if self.dprLabel != label { self.dprLabel = label }
-                }
-            }
-        }
-        webView.evaluateJavaScript("try{localStorage.getItem('blr_last_error')||''}catch(e){''}") { value, _ in
-            if let text = value as? String {
-                DispatchQueue.main.async {
-                    if self.lastJSError != text { self.lastJSError = text }
-                }
-            }
-        }
-        webView.evaluateJavaScript("try{localStorage.getItem('blr_ws_last_close')||''}catch(e){''}") { value, _ in
-            if let text = value as? String, !text.isEmpty {
-                DispatchQueue.main.async {
-                    if self.wsLastClose != text { self.wsLastClose = text }
-                }
+        guard let webView = currentWebView, !samplePending else { return }
+        samplePending = true
+        let expectedGeneration = generation
+        webView.evaluateJavaScript("window.__blrSample ? window.__blrSample() : null") { [weak self] value, error in
+            guard let self = self, expectedGeneration == self.generation else { return }
+            self.samplePending = false
+            if let packet = value as? [String: Any] {
+                self.receive(packet, mainFrame: true)
+            } else if let error = error {
+                self.persist("SAMPLE_UNAVAILABLE", detail: ["error": error.localizedDescription])
             }
         }
     }
 
-    func recordEvent(_ text: String) {
+    func recordEvent(_ text: String, detail: [String: Any] = [:]) {
+        let safe = Self.scrub(text)
+        persist(safe, detail: detail)
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
-        let line = formatter.string(from: Date()) + " " + text
-        DispatchQueue.main.async {
-            self.events.insert(line, at: 0)
-            if self.events.count > 6 { self.events.removeLast() }
+        let line = formatter.string(from: Date()) + " " + String(safe.prefix(180))
+        if Thread.isMainThread {
+            events.insert(line, at: 0)
+            if events.count > 6 { events.removeLast() }
+        } else {
+            DispatchQueue.main.async {
+                self.events.insert(line, at: 0)
+                if self.events.count > 6 { self.events.removeLast() }
+            }
         }
     }
 
@@ -81,13 +224,113 @@ final class Telemetry: ObservableObject {
         formatter.dateFormat = "HH:mm:ss"
         lastKillAt = formatter.string(from: Date())
         flashKill = true
-        recordEvent("KILL #\(killCount) 引擎被系统回收")
+        recordEvent("KILL #\(killCount) WebContent终止，原因未知", detail: ["lastSample": lastSample, "killCount": killCount])
         // 画质降档不在这里做：进程已死，JS 上下文不存在，localStorage 写入无效。
         // 降档由 webViewWebContentProcessDidTerminate 里随恢复 URL 参数（blr_dpr）传递。
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.flashKill = false
         }
     }
+}
+
+// Kept in this source file so the existing Xcode target includes the probe without project changes.
+enum GameDiagnosticProbe {
+    static let script = #"""
+    (function () {
+      'use strict';
+      if (window.__blrDiagnosticInstalled) return;
+      window.__blrDiagnosticInstalled = true;
+      var docID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+      function safeURL(value) {
+        try {
+          var u = new URL(String(value || ''), location.href);
+          u.search = ''; u.hash = ''; u.username = ''; u.password = '';
+          return u.href.slice(0, 1024);
+        } catch (_) { return '[invalid URL]'; }
+      }
+      function scrub(value, limit) {
+        var text;
+        try { text = String(value == null ? '' : value); } catch (_) { return '[unreadable]'; }
+        return text.slice(0, limit || 4096)
+          .replace(/\b(?:https?|wss?):\/\/[^\s<>"']+/gi, function (url) { return safeURL(url); })
+          .replace(/\b(password|pwd|token|authorization|devuid|SDK_UID)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
+      }
+      function storedDPR() {
+        try { return String(localStorage.getItem('blr_dpr') || '').slice(0, 16); }
+        catch (_) { return ''; }
+      }
+      function packet(kind, fields) {
+        var result = fields || {};
+        result.kind = kind;
+        result.at = new Date().toISOString();
+        result.page = safeURL(location.href);
+        result.docID = docID;
+        return result;
+      }
+      function emit(kind, fields) {
+        try { window.webkit.messageHandlers.blr.postMessage(packet(kind, fields)); } catch (_) {}
+      }
+      function reportError(kind, reason, event) {
+        var message = 'unknown error', stack = '';
+        try {
+          message = reason && reason.message ? reason.message : String(reason == null ? 'unknown error' : reason);
+          stack = reason && reason.stack ? reason.stack : '';
+        } catch (_) { message = '[unreadable error]'; }
+        emit(kind, {message: scrub(message), stack: scrub(stack, 16384),
+          file: event && event.filename ? safeURL(event.filename) : '',
+          line: event && Number(event.lineno) || 0, column: event && Number(event.colno) || 0});
+      }
+      window.addEventListener('error', function (event) {
+        if (event.target && event.target !== window && !event.message) {
+          emit('RESOURCE', {message: String(event.target.tagName || 'resource'),
+            file: safeURL(event.target.src || event.target.href || '')});
+          return;
+        }
+        reportError('JSERR', event.error || event.message, event);
+      }, true);
+      window.addEventListener('unhandledrejection', function (event) {
+        reportError('PREJ', event.reason, null);
+      });
+      window.addEventListener('webglcontextlost', function (event) {
+        // Observe only: do not preventDefault or force WebGL restoration.
+        emit('WEBGL_LOST', {message: scrub(event.statusMessage || 'context lost')});
+      }, true);
+      window.addEventListener('webglcontextrestored', function () { emit('WEBGL_RESTORED'); }, true);
+      window.__blrSafeURL = safeURL;
+      window.__blrSafeText = scrub;
+      window.__blrSample = function () {
+        try {
+          var list = document.querySelectorAll('canvas'), canvases = [];
+          for (var i = 0; i < Math.min(list.length, 4); i++) {
+            var c = list[i], rect = c.getBoundingClientRect();
+            canvases.push({width: c.width, height: c.height, cssWidth: rect.width, cssHeight: rect.height,
+              scaleX: rect.width ? c.width / rect.width : null,
+              scaleY: rect.height ? c.height / rect.height : null});
+          }
+          var cocos = {}, cc = window.cc;
+          try {
+            if (cc && cc.view) {
+              if (typeof cc.view.getDevicePixelRatio === 'function') cocos.dpr = cc.view.getDevicePixelRatio();
+              if (typeof cc.view.getFrameSize === 'function') {
+                var frame = cc.view.getFrameSize(); cocos.frame = {width: frame.width, height: frame.height};
+              }
+              if (typeof cc.view.getDesignResolutionSize === 'function') {
+                var design = cc.view.getDesignResolutionSize(); cocos.design = {width: design.width, height: design.height};
+              }
+            }
+          } catch (error) { cocos.error = scrub(error.message); }
+          return packet('SAMPLE', {dpr: Number(window.devicePixelRatio),
+            requested: String(new URL(location.href).searchParams.get('blr_dpr') || '').slice(0, 16),
+            stored: storedDPR(), viewport: {width: innerWidth, height: innerHeight}, canvases: canvases,
+            cocos: cocos, ready: document.readyState, visibility: document.visibilityState});
+        } catch (error) { return packet('PROBE_ERROR', {message: scrub(error.message)}); }
+      };
+      document.addEventListener('DOMContentLoaded', function () {
+        try { window.webkit.messageHandlers.blr.postMessage(window.__blrSample()); } catch (_) {}
+      }, {once: true});
+      emit('PAGE', {message: 'document start'});
+    })();
+    """#
 }
 
 struct GameWebView: UIViewRepresentable {
@@ -111,11 +354,12 @@ struct GameWebView: UIViewRepresentable {
         // 页面导航侦探：区分「游戏 JS 主动跳转」与「进程被杀后的恢复加载」
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if navigationAction.targetFrame?.isMainFrame ?? true {
-                let url = navigationAction.request.url?.absoluteString ?? "?"
+                let url = navigationAction.request.url
                 if stage == .game {
                     let kind = recovering ? "RECOVER" : "NAV"
-                    let short = url.count > 70 ? String(url.prefix(70)) + "…" : url
-                    Telemetry.shared.recordEvent("\(kind) \(short)")
+                    let target = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first { $0.name == "blr_dpr" }?.value
+                    Telemetry.shared.recordEvent("\(kind) target=\(target ?? "stored")x \(Telemetry.safeURL(url))")
+                    Telemetry.shared.invalidateSample(target: target.map { $0 + "x" })
                     recovering = false
                 }
             }
@@ -123,11 +367,33 @@ struct GameWebView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "blr", let body = message.body as? String else { return }
-            Telemetry.shared.recordEvent(body)
+            guard message.name == "blr" else { return }
+            if let packet = message.body as? [String: Any] {
+                Telemetry.shared.receive(packet, mainFrame: message.frameInfo.isMainFrame)
+            } else if let body = message.body as? String {
+                Telemetry.shared.recordEvent(String(body.prefix(4096)))
+            }
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            Telemetry.shared.recordEvent("COMMIT \(Telemetry.safeURL(webView.url))")
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            recordNavigationFailure(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            recordNavigationFailure(error)
+        }
+
+        private func recordNavigationFailure(_ error: Error) {
+            let failure = error as NSError
+            Telemetry.shared.recordEvent("NAV_FAIL code=\(failure.code)", detail: ["domain": failure.domain, "message": failure.localizedDescription])
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Telemetry.shared.recordEvent("FINISH \(Telemetry.safeURL(webView.url))")
             switch stage {
             case .bootstrap:
                 stage = .game
@@ -152,21 +418,7 @@ struct GameWebView: UIViewRepresentable {
                 let script = """
                 (function () {
                   try {
-                    window.addEventListener('error', function (e) {
-                      try {
-                        var m = (e && e.message) ? e.message : 'script error';
-                        localStorage.setItem('blr_last_error', m.substring(0, 60) + ' @' + new Date().toLocaleTimeString());
-                        if (window.__blrEvent) window.__blrEvent('JSERR ' + m.substring(0, 50));
-                      } catch (_) {}
-                    }, true);
-                    window.addEventListener('unhandledrejection', function (e) {
-                      try {
-                        var r = e && e.reason;
-                        var m = (r && r.message) ? r.message : (r ? String(r) : 'promise rejection');
-                        localStorage.setItem('blr_last_error', ('PREJ ' + m).substring(0, 60) + ' @' + new Date().toLocaleTimeString());
-                        if (window.__blrEvent) window.__blrEvent('JSERR PREJ ' + m.substring(0, 44));
-                      } catch (_) {}
-                    });
+                    // Error observers are installed at document start by diagnosticScript.
                     function optimizePerformance() {
                       try {
                         if (window.cc && cc.game && cc.game.setFrameRate) cc.game.setFrameRate(30);
@@ -176,9 +428,7 @@ struct GameWebView: UIViewRepresentable {
                     optimizePerformance();
                     setTimeout(optimizePerformance, 1000);
                     setTimeout(optimizePerformance, 3000);
-                    // 纹理上传 GPU 后立即释放 CPU 侧图片缓存（官方宏，默认关闭）。
-                    // 游戏图片是 CPU/GPU 双份存储，此开关砍掉一半 JS 堆占用，无副作用。
-                    // 时机：页面 didFinish 时场景尚未启动，批量纹理还未加载，设置及时生效。
+                    // Preserve the previous optimization; its effect is not established by this probe.
                     try {
                       if (window.cc && cc.macro) cc.macro.CLEANUP_IMAGE_CACHE = true;
                     } catch (e) {}
@@ -196,6 +446,8 @@ struct GameWebView: UIViewRepresentable {
                 Telemetry.shared.recordKill()
                 // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
                 let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount)
+                Telemetry.shared.invalidateSample(target: dpr + "x")
+                Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x")
                 webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr)))
             }
         }
@@ -249,8 +501,7 @@ struct GameWebView: UIViewRepresentable {
                 if (window.__blrSpyHooked) return;
                 window.__blrSpyHooked = true;
                 function blrEvent(text) {
-                  try { window.webkit.messageHandlers.blr.postMessage(text); } catch (e) {}
-                  try { localStorage.setItem('blr_events_log', text + ' @' + new Date().toLocaleTimeString()); } catch (e) {}
+                  try { window.webkit.messageHandlers.blr.postMessage(window.__blrSafeText ? window.__blrSafeText(text) : 'EVENT'); } catch (e) {}
                 }
                 window.__blrEvent = blrEvent;
                 // WebSocket 断线
@@ -274,7 +525,7 @@ struct GameWebView: UIViewRepresentable {
                 ['pushState', 'replaceState'].forEach(function (name) {
                   var orig = history[name];
                   history[name] = function () {
-                    try { blrEvent('SPA ' + String(arguments[2] || '').substring(0, 60)); } catch (e) {}
+                    try { blrEvent('SPA ' + window.__blrSafeURL(arguments[2] || location.href)); } catch (e) {}
                     return orig.apply(history, arguments);
                   };
                 });
@@ -291,7 +542,7 @@ struct GameWebView: UIViewRepresentable {
                   try {
                     if (location.href !== lastHref) {
                       lastHref = location.href;
-                      blrEvent('LOC ' + location.href.substring(0, 70));
+                      blrEvent('LOC ' + window.__blrSafeURL(location.href));
                     }
                   } catch (e) {}
                 }, 800);
@@ -301,6 +552,8 @@ struct GameWebView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: GameDiagnosticProbe.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         configuration.userContentController.addUserScript(dprScript)
         configuration.userContentController.addUserScript(spyScript)
         configuration.userContentController.add(context.coordinator, name: "blr")
@@ -329,13 +582,28 @@ struct GameWebView: UIViewRepresentable {
 
 // MARK: - 顶部观测浮层（不拦截触摸，纯展示）
 
+private struct DiagnosticExport: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct DiagnosticShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 struct GameHUD: View {
     @ObservedObject var telemetry = Telemetry.shared
+    @State private var export: DiagnosticExport?
+    @State private var exporting = false
 
     var body: some View {
         VStack(spacing: 2) {
             if telemetry.flashKill {
-                Text("⚠ 游戏引擎被系统回收 · 已自动恢复 #\(telemetry.killCount) \(telemetry.lastKillAt)")
+                Text("WebContent终止 · 正在重新加载 #\(telemetry.killCount) \(telemetry.lastKillAt)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
@@ -353,7 +621,7 @@ struct GameHUD: View {
                     .background(Color.black.opacity(0.4))
                     .cornerRadius(4)
             }
-            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount) · 画质\(telemetry.dprLabel)")
+            Text("diag3 · 宿主余量\(telemetry.availMB)MB · 终止\(telemetry.killCount) · 目标\(telemetry.targetDPR) / 实测\(telemetry.dprLabel) · 画布\(telemetry.canvasLabel)")
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundColor(Color.white.opacity(0.45))
                 .padding(.horizontal, 6)
@@ -362,6 +630,33 @@ struct GameHUD: View {
                 .cornerRadius(4)
         }
         .allowsHitTesting(false)
+        .overlay(alignment: .bottomTrailing) {
+            Button {
+                exporting = true
+                telemetry.exportLogs { result in
+                    exporting = false
+                    switch result {
+                    case .success(let url): export = DiagnosticExport(url: url)
+                    case .failure(let error): telemetry.logError = error.localizedDescription
+                    }
+                }
+            } label: {
+                Text(exporting ? "导出中" : "导出日志")
+                    .font(.system(size: 10))
+                    .padding(10)
+                    .frame(minWidth: 64, minHeight: 44)
+                    .background(Color.black.opacity(0.75))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
+            }
+            .disabled(exporting)
+            .allowsHitTesting(true)
+            .offset(x: 0, y: 46)
+        }
+        .sheet(item: $export) { item in DiagnosticShareSheet(url: item.url) }
+        .alert("诊断日志", isPresented: Binding(get: { !telemetry.logError.isEmpty }, set: { if !$0 { telemetry.logError = "" } })) {
+            Button("确定") { telemetry.logError = "" }
+        } message: { Text(telemetry.logError) }
     }
 
     private func eventColor(_ line: String) -> Color {
