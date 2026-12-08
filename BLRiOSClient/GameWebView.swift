@@ -21,6 +21,8 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
+    // 当前画质档（devicePixelRatio），被杀后自动降档防连环杀
+    @Published var dprLabel: String = "2x"
     // 统一事件流水：跳选区瞬间的判决书（KILL/RECOVER/NAV/SPA/UNLOAD/LOC/WS/JSERR）
     @Published var events: [String] = []
 
@@ -39,6 +41,14 @@ final class Telemetry: ObservableObject {
     private func poll() {
         availMB = Int(os_proc_available_memory() / 1_048_576)
         guard let webView = currentWebView else { return }
+        webView.evaluateJavaScript("try{localStorage.getItem('blr_dpr')||'2'}catch(e){'2'}") { value, _ in
+            if let text = value as? String, !text.isEmpty {
+                DispatchQueue.main.async {
+                    let label = text + "x"
+                    if self.dprLabel != label { self.dprLabel = label }
+                }
+            }
+        }
         webView.evaluateJavaScript("try{localStorage.getItem('blr_last_error')||''}catch(e){''}") { value, _ in
             if let text = value as? String {
                 DispatchQueue.main.async {
@@ -72,6 +82,8 @@ final class Telemetry: ObservableObject {
         lastKillAt = formatter.string(from: Date())
         flashKill = true
         recordEvent("KILL #\(killCount) 引擎被系统回收")
+        // 画质降档不在这里做：进程已死，JS 上下文不存在，localStorage 写入无效。
+        // 降档由 webViewWebContentProcessDidTerminate 里随恢复 URL 参数（blr_dpr）传递。
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.flashKill = false
         }
@@ -147,10 +159,12 @@ struct GameWebView: UIViewRepresentable {
                         if (window.__blrEvent) window.__blrEvent('JSERR ' + m.substring(0, 50));
                       } catch (_) {}
                     }, true);
-                    window.addEventListener('unhandledrejection', function () {
+                    window.addEventListener('unhandledrejection', function (e) {
                       try {
-                        localStorage.setItem('blr_last_error', 'promise rejection @' + new Date().toLocaleTimeString());
-                        if (window.__blrEvent) window.__blrEvent('JSERR promise rejection');
+                        var r = e && e.reason;
+                        var m = (r && r.message) ? r.message : (r ? String(r) : 'promise rejection');
+                        localStorage.setItem('blr_last_error', ('PREJ ' + m).substring(0, 60) + ' @' + new Date().toLocaleTimeString());
+                        if (window.__blrEvent) window.__blrEvent('JSERR PREJ ' + m.substring(0, 44));
                       } catch (_) {}
                     });
                     function optimizePerformance() {
@@ -180,18 +194,30 @@ struct GameWebView: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.recovering = true
                 Telemetry.shared.recordKill()
-                // 直接重载游戏入口：localStorage 持久化凭据仍在，游戏自动登录。
-                // 不用 reload() —— 避免 bootstrap 空壳页残留在导航栈导致的恢复失败。
-                webView.load(URLRequest(url: Coordinator.gameURL()))
+                // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
+                let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount)
+                webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr)))
             }
         }
 
-        static func gameURL() -> URL {
+        // 自适应画质阶梯（原生侧传递，恢复 URL 参数直达，不再依赖被杀进程的 localStorage）：
+        // 第 1 次被杀 -> 1.5x；第 2 次 -> 1.25x；第 3 次起 -> 1.0x
+        static func dprForKillCount(_ count: Int) -> String {
+            if count <= 1 { return "1.5" }
+            if count == 2 { return "1.25" }
+            return "1"
+        }
+
+        static func gameURL(dpr: String? = nil) -> URL {
             var components = URLComponents(string: "http://106.53.4.243:81/index.html")!
-            components.queryItems = [
+            var items = [
                 URLQueryItem(name: "client", value: "20260907-3"),
                 URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970 * 1000)))
             ]
+            if let d = dpr {
+                items.append(URLQueryItem(name: "blr_dpr", value: d))
+            }
+            components.queryItems = items
             return components.url!
         }
     }
@@ -207,8 +233,10 @@ struct GameWebView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
+        // dprScript：优先读恢复 URL 的 blr_dpr 参数（原生侧阶梯降档通道），
+        // 读到后写回 localStorage 持久化；无参数时回退 localStorage（默认 2）。
         let dprScript = WKUserScript(
-            source: "try{Object.defineProperty(window,'devicePixelRatio',{get:function(){return 2;},configurable:true});}catch(e){}",
+            source: "try{var m=location.href.match(/[?&]blr_dpr=([\\d.]+)/);var d=m?parseFloat(m[1]):(parseFloat(localStorage.getItem('blr_dpr'))||2);if(d<2){try{localStorage.setItem('blr_dpr',String(d))}catch(e){}Object.defineProperty(window,'devicePixelRatio',{get:function(){return d;},configurable:true});}}catch(e){}",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -325,7 +353,7 @@ struct GameHUD: View {
                     .background(Color.black.opacity(0.4))
                     .cornerRadius(4)
             }
-            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount)")
+            Text("RAM \(telemetry.availMB)MB · 恢复\(telemetry.killCount) · 画质\(telemetry.dprLabel)")
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundColor(Color.white.opacity(0.45))
                 .padding(.horizontal, 6)
