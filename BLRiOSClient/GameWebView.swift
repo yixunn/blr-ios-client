@@ -14,7 +14,7 @@ struct AuthSession: Identifiable {
 
 final class Telemetry: ObservableObject {
     static let shared = Telemetry()
-    static let diagnosticVersion = "autoreturn3"
+    static let diagnosticVersion = "autoreturn4"
     private let sessionID = UUID().uuidString
     private let logQueue = DispatchQueue(label: "blr.diagnostics.file")
     private let logURL: URL
@@ -85,7 +85,8 @@ final class Telemetry: ObservableObject {
         let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR",
                        "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
                        "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
-                       "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE"]
+                       "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE",
+                       "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE"]
         guard allowed.contains(kind) else { return }
         let fields = ["message", "stack", "file", "line", "column", "page", "at", "dpr", "requested", "stored", "viewport", "canvases", "cocos", "ready", "visibility", "docID", "storageError"]
         var detail = packet.filter { fields.contains($0.key) }
@@ -119,6 +120,9 @@ final class Telemetry: ObservableObject {
             if kind == "AUTO_BLOCKED" { autoReturnLabel = "保留手动选择" }
             if kind == "AUTO_TIMEOUT" { autoReturnLabel = "恢复超时" }
             if kind == "AUTO_SCENE" { autoReturnLabel = "场景已切换" }
+            if kind == "AUTO_SOCKET" && (packet["message"] as? String)?.contains("connected=true") == true { autoReturnLabel = "已连接待核服" }
+            if kind == "AUTO_SERVER_MATCH" && (packet["message"] as? String)?.contains("match=true") == true { autoReturnLabel = "已核对历史服" }
+            if kind == "AUTO_OBSERVE_DONE" { autoReturnLabel = "连服与区服已核实" }
             if kind == "AUTO_ENTRY_HOOKS" && autoReturnLabel == "待命中" { autoReturnLabel = "钩子就绪" }
             recordEvent(kind + " " + (packet["message"] as? String ?? ""), detail: detail)
         }
@@ -171,7 +175,7 @@ final class Telemetry: ObservableObject {
                 var data = Data()
                 if FileManager.default.fileExists(atPath: previous.path) { data.append(try Data(contentsOf: previous)) }
                 data.append(try Data(contentsOf: self.logURL))
-                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag3-\(UUID().uuidString).jsonl")
+                let output = FileManager.default.temporaryDirectory.appendingPathComponent("blr-diag4-\(UUID().uuidString).jsonl")
                 try data.write(to: output, options: .atomic)
                 DispatchQueue.main.async { completion(.success(output)) }
             } catch { DispatchQueue.main.async { completion(.failure(error)) } }
@@ -383,11 +387,16 @@ enum GameAutoReturn {
         var text = String(value || '');
         return /\/servers?(?:[?#]|$)|\/dev\/servers(?:[?#]|$)/.test(text);
       }
+      function isEnterURL(value) {
+        try { return /\/user\/enter(?:[?#]|$)/.test(new URL(String(value || ''), location.href).pathname); }
+        catch (_) { return false; }
+      }
       // Observe API requests only. Leave native event descriptors and response bodies intact.
       var proto = XMLHttpRequest.prototype;
       var origOpen = proto.open;
       var origAdd = proto.addEventListener;
       var openCount = 0;
+      var enterRequestCount = 0;
       proto.open = function (method, url) {
         var result = origOpen.apply(this, arguments);
         try {
@@ -404,22 +413,92 @@ enum GameAutoReturn {
               xhr.removeEventListener('loadend', done);
             });
           }
+          if (isEnterURL(url) && enterRequestCount < 10 && typeof origAdd === 'function') {
+            enterRequestCount++;
+            var enterXHR = this;
+            origAdd.call(enterXHR, 'loadend', function enterDone() {
+              // Status only; never read response, responseText, headers, or request credentials.
+              report('AUTO_ENTER_HTTP', 'status=' + enterXHR.status);
+              enterXHR.removeEventListener('loadend', enterDone);
+            });
+          }
         } catch (_) {}
         return result;
       };
       report('AUTO_ENTRY_HOOKS', 'native-events=preserved response=unmodified');
 
       var sdkRequested = false, listRequested = false, submitted = false, stopped = false;
-      var seenAt = 0, authAt = 0, lastState = '', submittedView = null;
+      var seenAt = 0, authAt = 0, lastState = '';
+      var targetServerId = '', targetServerName = '', lastObservedScene = null;
+      var lastSocketState = null, lastServerObservation = '', lastServerMatch = null, lastObserverError = '';
+      var readinessTimer = null, observationTimer = null;
       function state(kind, message) {
         if (kind + message === lastState) return;
         lastState = kind + message;
         report(kind, message);
       }
       function stop(kind, message) {
+        if (stopped) return;
         stopped = true;
         clearInterval(fallbackTimer);
+        if (readinessTimer !== null) clearTimeout(readinessTimer);
+        if (observationTimer !== null) clearTimeout(observationTimer);
         report(kind, message);
+      }
+      function observeAfterSubmit(scene) {
+        try {
+          var sceneName = String(scene && scene.name || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+          if (lastObservedScene === null) lastObservedScene = sceneName;
+          else if (sceneName !== lastObservedScene) {
+            lastObservedScene = sceneName;
+            report('AUTO_SCENE', 'scene=' + sceneName);
+          }
+          var requireModule = window.__require;
+          var logicModule = requireModule && requireModule('GameLogic');
+          var gameLogic = logicModule && logicModule.default;
+          var serverMgr = gameLogic && gameLogic.ServerMgr;
+          var connected = serverMgr && typeof serverMgr.connected === 'boolean' ? serverMgr.connected : null;
+          var socketState = connected === null ? 'unavailable' : 'connected=' + connected;
+          if (socketState !== lastSocketState) {
+            lastSocketState = socketState;
+            report('AUTO_SOCKET', socketState);
+          }
+
+          var modelModule = requireModule && requireModule('GameModel');
+          var gameModel = modelModule && modelModule.default;
+          var playerModel = gameModel && gameModel.PlayerModel;
+          var player = playerModel && playerModel.playerInfo;
+          var playerInfo = player && player.scData && player.scData.info;
+          var actualServerId = player && player.servid != null ? String(player.servid) :
+            (playerInfo && playerInfo.servid != null ? String(playerInfo.servid) : '');
+          if (!/^[1-9][0-9]*$/.test(actualServerId)) actualServerId = '';
+          var actualServerName = player && player.server_name != null ? String(player.server_name) :
+            (playerInfo && playerInfo.serv_info && playerInfo.serv_info.sname != null ? String(playerInfo.serv_info.sname) : '');
+          actualServerName = actualServerName.replace(/[\r\n|]/g, '_').slice(0, 64);
+          var serverObservation = actualServerId || actualServerName;
+          if (serverObservation && serverObservation !== lastServerObservation) {
+            lastServerObservation = serverObservation;
+            report('AUTO_SERVER_OBS', 'actualId=' + (actualServerId || 'unknown') +
+              ' actualName=' + (actualServerName || 'unknown'));
+          }
+          var matches = null;
+          if (targetServerId && actualServerId) matches = targetServerId === actualServerId;
+          else if (targetServerName && actualServerName) matches = targetServerName === actualServerName;
+          if (matches !== null && matches !== lastServerMatch) {
+            lastServerMatch = matches;
+            report('AUTO_SERVER_MATCH', 'match=' + matches + ' target=' + (targetServerId || 'name-only') +
+              ' actual=' + (actualServerId || 'name-only'));
+          }
+          if (connected === true && matches === true) {
+            stop('AUTO_OBSERVE_DONE', 'connected=true target-server=matched scene=' + sceneName);
+          }
+        } catch (error) {
+          var errorType = String(error && error.name || 'Error').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'Error';
+          if (errorType !== lastObserverError) {
+            lastObserverError = errorType;
+            report('AUTO_OBSERVE_ERROR', 'read-only observer error type=' + errorType);
+          }
+        }
       }
       function findView(node, depth) {
         if (!node || depth > 8) return null;
@@ -440,9 +519,7 @@ enum GameAutoReturn {
           if (!scene) return;
           var view = findView(scene, 0);
           if (submitted) {
-            if (!view || view !== submittedView) {
-              stop('AUTO_SCENE', 'left LoginScenes after submit; connection not asserted');
-            }
+            observeAfterSubmit(scene);
             return;
           }
           if (!view) return;
@@ -502,9 +579,15 @@ enum GameAutoReturn {
           // auto_entry=true sends servid=-1. Use the verified exact saved server instead.
           model.loginData = target;
           data.auto_entry = false;
+          targetServerId = String(target.servid);
+          targetServerName = String(target.sname || '').replace(/[\r\n|]/g, '_').slice(0, 64);
+          lastObservedScene = String(scene.name || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
           submitted = true;
-          submittedView = view;
-          report('AUTO_FALLBACK', 'submit saved server=' + String(target.servid));
+          report('AUTO_FALLBACK', 'submit saved server=' + targetServerId);
+          if (readinessTimer !== null) clearTimeout(readinessTimer);
+          observationTimer = setTimeout(function () {
+            if (!stopped) stop('AUTO_TIMEOUT', 'submitted; connection or target server not confirmed');
+          }, 60000);
           var result = view.onLogin();
           if (result && typeof result.catch === 'function') {
             result.catch(function () { stop('AUTO_FALLBACK_ERROR', 'login promise rejected'); });
@@ -513,8 +596,8 @@ enum GameAutoReturn {
           stop('AUTO_FALLBACK_ERROR', 'recovery exception type=' + String(error && error.name || 'Error'));
         }
       }, 500);
-      setTimeout(function () {
-        if (!stopped) stop('AUTO_TIMEOUT', submitted ? 'submitted; no confirmed scene transition' : 'readiness timeout');
+      readinessTimer = setTimeout(function () {
+        if (!stopped && !submitted) stop('AUTO_TIMEOUT', 'readiness timeout');
       }, 60000);
       report('AUTO_ENTRY_READY', 'armed for recovery');
     })();
