@@ -443,10 +443,10 @@ enum GameDiagnosticProbe {
           window.__blrInstallEnterProbe();
           var scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
           result.scene = String(scene && scene.name || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-          // Bounded traversal; never retain a scene, component, role object, or asset reference.
+          // Bound every candidate, including null and depth-rejected children; retain no game objects.
           var budget = 256;
           function find(node, depth) {
-            if (!node || depth > 8 || budget-- <= 0) return null;
+            if (budget-- <= 0 || !node || depth > 8) return null;
             var view = node.getComponent && node.getComponent('LoginScenes');
             if (view) return view;
             var children = node.children || [];
