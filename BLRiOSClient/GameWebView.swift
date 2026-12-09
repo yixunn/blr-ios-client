@@ -624,6 +624,7 @@ enum GameAutoReturn {
       function stop(kind, message) {
         if (stopped) return;
         stopped = true;
+        resetViewSearch();
         clearInterval(fallbackTimer);
         if (readinessTimer !== null) clearTimeout(readinessTimer);
         if (observationTimer !== null) clearTimeout(observationTimer);
@@ -714,15 +715,53 @@ enum GameAutoReturn {
           }
         }
       }
-      function findView(node, depth) {
-        if (!node || depth > 8) return null;
-        var view = node.getComponent && node.getComponent('LoginScenes');
-        if (view) return view;
-        var children = node.children || [];
-        for (var i = 0; i < children.length; i++) {
-          view = findView(children[i], depth + 1);
-          if (view) return view;
+      var searchScene = null, searchFrames = [];
+      function resetViewSearch() {
+        searchScene = null;
+        searchFrames = [];
+      }
+      function findView(scene) {
+        // Charge resumed-path validation and every candidate, including holes/depth rejects.
+        // Keep only the active DFS path (at most nine frames), never copy a child list.
+        var budget = 256;
+        if (searchScene !== scene) resetViewSearch();
+        if (searchScene) {
+          for (var i = 0; i < searchFrames.length; i++) {
+            budget--;
+            var frame = searchFrames[i], parent = i > 0 ? searchFrames[i - 1] : null;
+            if (parent && parent.children[parent.next - 1] !== frame.node) {
+              resetViewSearch();
+              break;
+            }
+            var current = frame.node.children || null;
+            if (current !== frame.children || (current && current.length || 0) !== frame.length) {
+              resetViewSearch();
+              break;
+            }
+          }
         }
+        if (!searchScene) {
+          searchScene = scene;
+          budget--;
+          var view = scene.getComponent && scene.getComponent('LoginScenes');
+          if (view) { resetViewSearch(); return view; }
+          var children = scene.children || null;
+          searchFrames.push({node: scene, children: children, length: children && children.length || 0, next: 0});
+        }
+        while (searchFrames.length && budget > 0) {
+          var top = searchFrames[searchFrames.length - 1];
+          if (top.next >= top.length) { searchFrames.pop(); continue; }
+          budget--;
+          var node = top.children[top.next++], depth = searchFrames.length;
+          if (!node || depth > 8) continue;
+          var view = node.getComponent && node.getComponent('LoginScenes');
+          if (view) { resetViewSearch(); return view; }
+          var children = node.children || null;
+          if (children && children.length) {
+            searchFrames.push({node: node, children: children, length: children.length, next: 0});
+          }
+        }
+        if (!searchFrames.length) resetViewSearch();
         return null;
       }
       var fallbackTimer = setInterval(function () {
@@ -730,12 +769,13 @@ enum GameAutoReturn {
         try {
           var cc = window.cc;
           var scene = cc && cc.director && cc.director.getScene ? cc.director.getScene() : null;
-          if (!scene) return;
-          var view = findView(scene, 0);
+          if (!scene) { resetViewSearch(); return; }
           if (submitted) {
+            resetViewSearch();
             observeAfterSubmit(scene);
             return;
           }
+          var view = findView(scene);
           if (!view) return;
           if (!seenAt) seenAt = Date.now();
           var model = view.m_login;
