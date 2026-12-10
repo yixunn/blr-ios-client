@@ -3,6 +3,10 @@ import UIKit
 import WebKit
 import os
 
+extension Notification.Name {
+    static let blrManualReload = Notification.Name("blr.manual.reload")
+}
+
 struct AuthSession: Identifiable {
     let id = UUID()
     let uid: String
@@ -38,7 +42,21 @@ final class Telemetry: ObservableObject {
         lastRealmComparison = ""
         recoveryDPRCeiling = nil
         lastSample = [:]
+        resetRecoveryBreaker()
         recordEvent("REALM_BASELINE_RESET account scope changed")
+    }
+
+    // 新登录会话重置断路器；连续终止达到阈值后停止自动重载/自动回服。
+    func resetRecoveryBreaker() {
+        consecutiveKills = 0
+        recoveryAutoStopped = false
+        recoveryStatus = ""
+    }
+
+    func rearmRecoveryManually() {
+        resetRecoveryBreaker()
+        recordEvent("RECOVERY_REARM manual")
+        NotificationCenter.default.post(name: .blrManualReload, object: nil)
     }
 
     private func observeRealm(_ packet: [String: Any]) {
@@ -262,6 +280,11 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
+    // 恢复闭环断路器：连续终止达到阈值后停止自动回服，只做整页重载并显示手动入口。
+    @Published var recoveryAutoStopped = false
+    @Published var recoveryStatus = ""
+    static let autoStopThreshold = 3
+    private(set) var consecutiveKills = 0
     // Measured window.devicePixelRatio, not the stored configuration.
     @Published var dprLabel: String = "待实测"
     // 恢复自动回服：待命 / 已武装 / 已命中 / 跳过 / 出错
@@ -330,6 +353,7 @@ final class Telemetry: ObservableObject {
         if let pressureAt = lastPressureAt {
             detail["secondsSinceMemoryWarning"] = max(0, ProcessInfo.processInfo.systemUptime - pressureAt)
         }
+        consecutiveKills += 1
         recordEvent("KILL #\(killCount) WebContent终止，原因未知", detail: detail)
         // 画质降档不在这里做：进程已死，JS 上下文不存在，localStorage 写入无效。
         // 降档由 webViewWebContentProcessDidTerminate 里随恢复 URL 参数（blr_dpr）传递。
@@ -872,9 +896,25 @@ struct GameWebView: UIViewRepresentable {
         var stage: Stage = .bootstrap
         // 进程被杀后置 true，下一次 main-frame 导航即"恢复加载"
         var recovering = false
+        weak var webView: WKWebView?
+        private var reloadObserver: NSObjectProtocol?
 
         init(session: AuthSession) {
             self.session = session
+            reloadObserver = NotificationCenter.default.addObserver(
+                forName: .blrManualReload, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self = self, let webView = self.webView else { return }
+                self.recovering = true
+                Telemetry.shared.recordEvent("RECOVERY_MANUAL_RELOAD dpr=stored auto=1")
+                webView.load(URLRequest(url: Coordinator.gameURL(autoReturn: true)))
+            }
+        }
+
+        deinit {
+            if let reloadObserver = reloadObserver {
+                NotificationCenter.default.removeObserver(reloadObserver)
+            }
         }
 
         // 页面导航侦探：区分「游戏 JS 主动跳转」与「进程被杀后的恢复加载」
@@ -968,14 +1008,45 @@ struct GameWebView: UIViewRepresentable {
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             DispatchQueue.main.async {
-                self.recovering = true
                 Telemetry.shared.recordKill()
+                let cycle = Telemetry.shared.consecutiveKills
                 // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
                 let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount, ceiling: Telemetry.shared.recoveryDPRCeiling)
                 Telemetry.shared.invalidateSample(target: dpr + "x")
+
+                // 断路器：连续终止达到阈值后不再自动整页重载，避免重复撞进同一终止窗口。
+                guard cycle < Telemetry.autoStopThreshold else {
+                    Telemetry.shared.recoveryAutoStopped = true
+                    Telemetry.shared.recoveryStatus = "连续终止 \(cycle) 次 · 已停止自动重载"
+                    Telemetry.shared.autoReturnLabel = "已暂停"
+                    Telemetry.shared.recordEvent("RECOVERY_AUTO_STOP cycle=\(cycle) threshold=\(Telemetry.autoStopThreshold) dpr=\(dpr)x auto=0",
+                                                detail: ["consecutiveKills": cycle, "killCount": Telemetry.shared.killCount])
+                    return
+                }
+
+                // 递增退避：把原本固定的 39–57 秒重载节奏拉开，降低连续撞同一窗口的概率。
+                let delay = Coordinator.recoveryDelay(for: cycle)
+                self.recovering = true
                 Telemetry.shared.autoReturnLabel = "待命中"
-                Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x auto=1")
-                webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
+                Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x auto=1 cycle=\(cycle) backoff=\(delay)s",
+                                            detail: ["consecutiveKills": cycle, "backoffSec": delay])
+                if delay <= 0 {
+                    webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
+                } else {
+                    Telemetry.shared.recoveryStatus = "\(Int(delay)) 秒后重载（第 \(cycle) 次）"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak webView] in
+                        guard let webView = webView else { return }
+                        webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
+                    }
+                }
+            }
+        }
+
+        static func recoveryDelay(for cycle: Int) -> TimeInterval {
+            switch cycle {
+            case 1: return 0
+            case 2: return 3
+            default: return min(30, Double(cycle - 1) * 5)
             }
         }
 
@@ -1096,6 +1167,7 @@ struct GameWebView: UIViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "blr")
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        context.coordinator.webView = webView
         webView.navigationDelegate = context.coordinator
         webView.backgroundColor = .black
         webView.isOpaque = true
@@ -1189,6 +1261,32 @@ struct GameHUD: View {
             .disabled(exporting)
             .allowsHitTesting(true)
             .offset(x: 0, y: 46)
+        }
+        .overlay(alignment: .bottomLeading) {
+            if telemetry.recoveryAutoStopped {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(telemetry.recoveryStatus.isEmpty ? "连续终止 · 自动重载已暂停" : telemetry.recoveryStatus)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Button {
+                        telemetry.rearmRecoveryManually()
+                    } label: {
+                        Text("手动重载")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color(hex: 0x2ECC71))
+                            .foregroundColor(.black)
+                            .cornerRadius(8)
+                    }
+                    .frame(minHeight: 44)
+                    .allowsHitTesting(true)
+                }
+                .padding(8)
+                .background(Color.black.opacity(0.82))
+                .cornerRadius(10)
+                .offset(x: 8, y: 46)
+            }
         }
         .sheet(item: $export) { item in DiagnosticShareSheet(url: item.url) }
         .alert("诊断日志", isPresented: Binding(get: { !telemetry.logError.isEmpty }, set: { if !$0 { telemetry.logError = "" } })) {
