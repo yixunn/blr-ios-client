@@ -7,6 +7,13 @@ workflows:
       xcode: latest
       cocoapods: default
     scripts:
+      - name: Verify recovery behavior and embedded scripts
+        script: |
+          set -e
+          mkdir -p build
+          python3 tools/test-recovery.py --baseline-ref 4d69f54e47917acc14c1e2a8eb2b4621a06dcc06 --json-out build/recovery-tests.json
+          node tools/test-autoreturn.cjs
+          node tools/test-diagnostics.cjs
       - name: Build unsigned IPA
         script: |
           set -e
@@ -33,6 +40,7 @@ workflows:
           ls -lh BLRiOSClient.ipa
     artifacts:
       - build/BLRiOSClient.ipa
+      - build/recovery-tests.json
     publishing:
       email:
         recipients:

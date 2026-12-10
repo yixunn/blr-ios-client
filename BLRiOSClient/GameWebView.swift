@@ -32,6 +32,7 @@ final class Telemetry: ObservableObject {
     private var lastPressureAt: TimeInterval?
     private var pressureCount = 0
     private var lastThermalState: Int?
+    private(set) var recoverySessionID = UUID()
 
     // A new authenticated game view starts a fresh baseline, even for the same account.
     // Recovery reuses that view; no account identifier is retained by telemetry.
@@ -42,6 +43,7 @@ final class Telemetry: ObservableObject {
         lastRealmComparison = ""
         recoveryDPRCeiling = nil
         lastSample = [:]
+        recoverySessionID = UUID()
         resetRecoveryBreaker()
         recordEvent("REALM_BASELINE_RESET account scope changed")
     }
@@ -54,9 +56,8 @@ final class Telemetry: ObservableObject {
     }
 
     func rearmRecoveryManually() {
-        resetRecoveryBreaker()
-        recordEvent("RECOVERY_REARM manual")
-        NotificationCenter.default.post(name: .blrManualReload, object: nil)
+        guard recoveryAutoStopped else { return }
+        NotificationCenter.default.post(name: .blrManualReload, object: recoverySessionID)
     }
 
     private func observeRealm(_ packet: [String: Any]) {
@@ -280,7 +281,7 @@ final class Telemetry: ObservableObject {
     @Published var lastJSError: String = ""
     @Published var wsLastClose: String = ""
     @Published var flashKill = false
-    // 恢复闭环断路器：连续终止达到阈值后停止自动回服，只做整页重载并显示手动入口。
+    // 本轮指新登录或手动重试之后；第三次终止停止整页重载和自动回服。
     @Published var recoveryAutoStopped = false
     @Published var recoveryStatus = ""
     static let autoStopThreshold = 3
@@ -302,6 +303,12 @@ final class Telemetry: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.poll()
         }
+    }
+
+    func detach(_ webView: WKWebView) {
+        guard currentWebView === webView else { return }
+        currentWebView = nil
+        invalidateSample()
     }
 
     private func poll() {
@@ -898,21 +905,69 @@ struct GameWebView: UIViewRepresentable {
         var recovering = false
         weak var webView: WKWebView?
         private var reloadObserver: NSObjectProtocol?
+        private var pendingRecovery: DispatchWorkItem?
+        private var recoveryRevision = 0
+        private var gameSessionID: UUID?
+        private var active = true
 
         init(session: AuthSession) {
             self.session = session
             super.init()
             reloadObserver = NotificationCenter.default.addObserver(
                 forName: .blrManualReload, object: nil, queue: .main
-            ) { [weak self] _ in
-                guard let self = self, let webView = self.webView else { return }
-                self.recovering = true
-                Telemetry.shared.recordEvent("RECOVERY_MANUAL_RELOAD dpr=stored auto=1")
-                webView.load(URLRequest(url: Coordinator.gameURL(autoReturn: true)))
+            ) { [weak self] notification in
+                guard let self = self, let webView = self.webView,
+                      let sessionID = notification.object as? UUID,
+                      sessionID == self.gameSessionID else { return }
+                self.manualReload(webView)
             }
         }
 
+        func bind(_ webView: WKWebView) {
+            self.webView = webView
+            gameSessionID = Telemetry.shared.recoverySessionID
+        }
+
+        private func isCurrent(_ webView: WKWebView) -> Bool {
+            active && self.webView === webView && gameSessionID == Telemetry.shared.recoverySessionID
+        }
+
+        private func cancelPendingRecovery() {
+            recoveryRevision += 1
+            pendingRecovery?.cancel()
+            pendingRecovery = nil
+        }
+
+        func deactivate() {
+            active = false
+            cancelPendingRecovery()
+            if let observer = reloadObserver {
+                NotificationCenter.default.removeObserver(observer)
+                reloadObserver = nil
+            }
+        }
+
+        private func manualReload(_ webView: WKWebView) {
+            guard isCurrent(webView), Telemetry.shared.recoveryAutoStopped else { return }
+            cancelPendingRecovery()
+            Telemetry.shared.resetRecoveryBreaker()
+            Telemetry.shared.recordEvent("RECOVERY_REARM manual")
+            Telemetry.shared.autoReturnLabel = "待命中"
+            Telemetry.shared.recoveryStatus = "手动重载中"
+            if stage == .bootstrap {
+                webView.loadHTMLString("<!doctype html><html><body></body></html>",
+                                       baseURL: URL(string: "http://106.53.4.243:81/")!)
+                return
+            }
+            let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount, ceiling: Telemetry.shared.recoveryDPRCeiling)
+            Telemetry.shared.invalidateSample(target: dpr + "x")
+            recovering = true
+            Telemetry.shared.recordEvent("RECOVERY_MANUAL_RELOAD target=\(dpr)x auto=1")
+            webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
+        }
+
         deinit {
+            pendingRecovery?.cancel()
             if let reloadObserver = reloadObserver {
                 NotificationCenter.default.removeObserver(reloadObserver)
             }
@@ -920,7 +975,12 @@ struct GameWebView: UIViewRepresentable {
 
         // 页面导航侦探：区分「游戏 JS 主动跳转」与「进程被杀后的恢复加载」
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard isCurrent(webView) else { decisionHandler(.cancel); return }
             if navigationAction.targetFrame?.isMainFrame ?? true {
+                if pendingRecovery != nil {
+                    cancelPendingRecovery()
+                    Telemetry.shared.recoveryStatus = ""
+                }
                 let url = navigationAction.request.url
                 if stage == .game {
                     let kind = recovering ? "RECOVER" : "NAV"
@@ -934,7 +994,7 @@ struct GameWebView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "blr" else { return }
+            guard message.name == "blr", let webView = message.webView, isCurrent(webView) else { return }
             if let packet = message.body as? [String: Any] {
                 Telemetry.shared.receive(packet, mainFrame: message.frameInfo.isMainFrame)
             } else if let body = message.body as? String {
@@ -960,6 +1020,7 @@ struct GameWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard isCurrent(webView) else { return }
             Telemetry.shared.recordEvent("FINISH \(Telemetry.safeURL(webView.url))")
             switch stage {
             case .bootstrap:
@@ -976,8 +1037,10 @@ struct GameWebView: UIViewRepresentable {
                 })();
                 """
 
-                webView.evaluateJavaScript(script) { _, _ in
-                    DispatchQueue.main.async {
+                webView.evaluateJavaScript(script) { [weak self, weak webView] _, _ in
+                    DispatchQueue.main.async { [weak self, weak webView] in
+                        guard let self = self, let webView = webView, self.isCurrent(webView),
+                              !Telemetry.shared.recoveryAutoStopped else { return }
                         webView.load(URLRequest(url: Coordinator.gameURL()))
                     }
                 }
@@ -1003,51 +1066,59 @@ struct GameWebView: UIViewRepresentable {
                 })();
                 """
                 webView.evaluateJavaScript(script, completionHandler: nil)
-                Telemetry.shared.attach(webView)
+                if !Telemetry.shared.recoveryAutoStopped {
+                    Telemetry.shared.recoveryStatus = ""
+                    Telemetry.shared.attach(webView)
+                }
             }
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self = self, let webView = webView, self.isCurrent(webView) else { return }
+                self.cancelPendingRecovery()
+                Telemetry.shared.detach(webView)
                 Telemetry.shared.recordKill()
                 let cycle = Telemetry.shared.consecutiveKills
-                // 画质降档随恢复 URL 传递（进程死后 JS 上下文不可用，localStorage 写入无效）
                 let dpr = Coordinator.dprForKillCount(Telemetry.shared.killCount, ceiling: Telemetry.shared.recoveryDPRCeiling)
                 Telemetry.shared.invalidateSample(target: dpr + "x")
-
-                // 断路器：连续终止达到阈值后不再自动整页重载，避免重复撞进同一终止窗口。
-                guard cycle < Telemetry.autoStopThreshold else {
+                guard self.stage == .game, cycle < Telemetry.autoStopThreshold else {
+                    self.recovering = false
                     Telemetry.shared.recoveryAutoStopped = true
-                    Telemetry.shared.recoveryStatus = "连续终止 \(cycle) 次 · 已停止自动重载"
+                    Telemetry.shared.recoveryStatus = self.stage == .bootstrap
+                        ? "初始化进程终止 · 请手动重试"
+                        : "本轮终止 \(cycle) 次 · 已停止自动重载"
                     Telemetry.shared.autoReturnLabel = "已暂停"
                     Telemetry.shared.recordEvent("RECOVERY_AUTO_STOP cycle=\(cycle) threshold=\(Telemetry.autoStopThreshold) dpr=\(dpr)x auto=0",
                                                 detail: ["consecutiveKills": cycle, "killCount": Telemetry.shared.killCount])
                     return
                 }
 
-                // 递增退避：把原本固定的 39–57 秒重载节奏拉开，降低连续撞同一窗口的概率。
                 let delay = Coordinator.recoveryDelay(for: cycle)
-                self.recovering = true
+                let expectedRevision = self.recoveryRevision
                 Telemetry.shared.autoReturnLabel = "待命中"
+                Telemetry.shared.recoveryStatus = "等待 \(Int(delay)) 秒后重载（本轮第 \(cycle) 次）"
                 Telemetry.shared.recordEvent("RECOVERY_REQUEST target=\(dpr)x auto=1 cycle=\(cycle) backoff=\(delay)s",
                                             detail: ["consecutiveKills": cycle, "backoffSec": delay])
-                if delay <= 0 {
+                let task = DispatchWorkItem { [weak self, weak webView] in
+                    guard let self = self, let webView = webView, self.isCurrent(webView),
+                          self.recoveryRevision == expectedRevision,
+                          !Telemetry.shared.recoveryAutoStopped else { return }
+                    self.pendingRecovery = nil
+                    self.recovering = true
+                    Telemetry.shared.recoveryStatus = "自动重载中（本轮第 \(cycle) 次）"
                     webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
-                } else {
-                    Telemetry.shared.recoveryStatus = "\(Int(delay)) 秒后重载（第 \(cycle) 次）"
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak webView] in
-                        guard let webView = webView else { return }
-                        webView.load(URLRequest(url: Coordinator.gameURL(dpr: dpr, autoReturn: true)))
-                    }
                 }
+                self.pendingRecovery = task
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
             }
         }
 
         static func recoveryDelay(for cycle: Int) -> TimeInterval {
             switch cycle {
-            case 1: return 0
-            case 2: return 3
-            default: return min(30, Double(cycle - 1) * 5)
+            case 1: return 2
+            case 2: return 5
+            default: return 0
             }
         }
 
@@ -1168,7 +1239,7 @@ struct GameWebView: UIViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "blr")
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        context.coordinator.webView = webView
+        context.coordinator.bind(webView)
         webView.navigationDelegate = context.coordinator
         webView.backgroundColor = .black
         webView.isOpaque = true
@@ -1180,6 +1251,15 @@ struct GameWebView: UIViewRepresentable {
     }
 
     static let sharedProcessPool = WKProcessPool()
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.deactivate()
+        Telemetry.shared.detach(webView)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "blr")
+        coordinator.webView = nil
+    }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         guard context.coordinator.stage == .bootstrap, webView.url == nil else { return }
@@ -1213,7 +1293,9 @@ struct GameHUD: View {
     var body: some View {
         VStack(spacing: 2) {
             if telemetry.flashKill {
-                Text("WebContent终止 · 正在重新加载 #\(telemetry.killCount) \(telemetry.lastKillAt)")
+                Text(telemetry.recoveryAutoStopped
+                     ? "WebContent终止 · 自动重载已暂停 #\(telemetry.killCount)"
+                     : "WebContent终止 #\(telemetry.killCount) \(telemetry.lastKillAt)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
@@ -1239,6 +1321,7 @@ struct GameHUD: View {
                 .background(Color.black.opacity(0.35))
                 .cornerRadius(4)
         }
+        .frame(maxWidth: .infinity)
         .allowsHitTesting(false)
         .overlay(alignment: .bottomTrailing) {
             Button {
@@ -1264,25 +1347,29 @@ struct GameHUD: View {
             .offset(x: 0, y: 46)
         }
         .overlay(alignment: .bottomLeading) {
-            if telemetry.recoveryAutoStopped {
+            if !telemetry.recoveryStatus.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(telemetry.recoveryStatus.isEmpty ? "连续终止 · 自动重载已暂停" : telemetry.recoveryStatus)
+                    Text(telemetry.recoveryStatus)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white)
-                    Button {
-                        telemetry.rearmRecoveryManually()
-                    } label: {
-                        Text("手动重载")
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color(hex: 0x2ECC71))
-                            .foregroundColor(.black)
-                            .cornerRadius(8)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false)
+                    if telemetry.recoveryAutoStopped {
+                        Button {
+                            telemetry.rearmRecoveryManually()
+                        } label: {
+                            Text("手动重载")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minWidth: 88, minHeight: 44)
+                                .background(Color(hex: 0x2ECC71))
+                                .foregroundColor(.black)
+                                .cornerRadius(8)
+                        }
+                        .allowsHitTesting(true)
                     }
-                    .frame(minHeight: 44)
-                    .allowsHitTesting(true)
                 }
+                .frame(maxWidth: 220, alignment: .leading)
                 .padding(8)
                 .background(Color.black.opacity(0.82))
                 .cornerRadius(10)
