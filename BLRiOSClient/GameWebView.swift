@@ -167,7 +167,7 @@ final class Telemetry: ObservableObject {
         guard let kind = packet["kind"] as? String else { return }
         let allowed = ["PAGE", "SAMPLE", "JSERR", "PREJ", "RESOURCE", "WEBGL_LOST", "WEBGL_RESTORED", "PROBE_ERROR",
                        "AUTO_ENTRY", "AUTO_ENTRY_READY", "AUTO_ENTRY_SKIP", "AUTO_ENTRY_ERROR",
-                       "AUTO_ENTRY_HOOKS", "XHR_OPEN", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
+                       "AUTO_ENTRY_HOOKS", "XHR_OPEN", "XHR_WATCH", "AUTO_FALLBACK", "AUTO_FALLBACK_ERROR",
                        "XHR_DONE", "AUTO_WAIT", "AUTO_SDK_LOGIN", "AUTO_SERVER_REFRESH", "AUTO_BLOCKED", "AUTO_TIMEOUT", "AUTO_SCENE",
                        "AUTO_ENTER_HTTP", "AUTO_SOCKET", "AUTO_SERVER_OBS", "AUTO_SERVER_CONTEXT", "AUTO_SERVER_MATCH", "AUTO_OBSERVE_ERROR", "AUTO_OBSERVE_DONE",
                        "ENTER_SERVER_PARAM", "ENTER_PROBE_READY", "ENTER_PROBE_ERROR"]
@@ -601,12 +601,17 @@ enum GameAutoReturn {
         try { return /\/user\/enter(?:[?#]|$)/.test(new URL(String(value || ''), location.href).pathname); }
         catch (_) { return false; }
       }
+      function isWatchURL(value) {
+        try { return /\/user\/(?:find_phone|reconnect)(?:[?#]|$)|\/sync_xcx(?:[?#]|$)/.test(new URL(String(value || ''), location.href).pathname); }
+        catch (_) { return false; }
+      }
       // Observe API requests only. Leave native event descriptors and response bodies intact.
       var proto = XMLHttpRequest.prototype;
       var origOpen = proto.open;
       var origAdd = proto.addEventListener;
       var openCount = 0;
       var enterRequestCount = 0;
+      var watchCount = 0;
       proto.open = function (method, url) {
         var result = origOpen.apply(this, arguments);
         try {
@@ -630,6 +635,15 @@ enum GameAutoReturn {
               // Status only; never read response, responseText, headers, or request credentials.
               report('AUTO_ENTER_HTTP', 'status=' + enterXHR.status);
               enterXHR.removeEventListener('loadend', enterDone);
+            });
+          }
+          if (isWatchURL(url) && watchCount < 20 && typeof origAdd === 'function') {
+            watchCount++;
+            var watchXHR = this;
+            origAdd.call(watchXHR, 'loadend', function watchDone() {
+              // Status only; never read response, responseText, headers, or request credentials.
+              report('XHR_WATCH', 'status=' + watchXHR.status + ' ' + clean);
+              watchXHR.removeEventListener('loadend', watchDone);
             });
           }
         } catch (_) {}

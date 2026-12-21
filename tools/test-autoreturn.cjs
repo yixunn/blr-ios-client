@@ -224,6 +224,36 @@ async function test(name, fn) { await fn(); passed++; console.log('PASS', name);
     for (let i = 0; i < 12; i++) { const retry = new b.XHR(); retry.open('POST', '/user/enter'); retry.finish(i === 0 ? 0 : 500); }
     assert.equal(b.count('AUTO_ENTER_HTTP'), 10, 'enter observation is capped at ten requests');
   });
+  await test('watch endpoints report status-only at loadend without reading response data', () => {
+    const b = boot();
+    const make = (url) => {
+      const x = new b.XHR();
+      Object.defineProperty(x, 'response', { get() { throw new Error('response must not be read'); } });
+      Object.defineProperty(x, 'responseText', { get() { throw new Error('responseText must not be read'); } });
+      Object.defineProperty(x, 'getAllResponseHeaders', { value() { throw new Error('headers must not be read'); } });
+      x.open('POST', url);
+      return x;
+    };
+    assert.equal(b.count('XHR_WATCH'), 0, 'nothing reported before loadend');
+    const find = make('/user/find_phone?token=credential&uid=private#frag');
+    find.finish(200);
+    const reported = b.messages.filter(m => m.kind === 'XHR_WATCH');
+    assert.equal(reported.length, 1);
+    assert.match(reported[0].message, /^status=200 .*\/user\/find_phone$/);
+    assert.ok(!JSON.stringify(b.messages).includes('credential'));
+    assert.ok(!JSON.stringify(b.messages).includes('private'));
+    assert.equal(find.events.get('loadend').size, 0, 'watch listener removed after fire');
+    make('/user/reconnect').finish(500);
+    make('/sync_xcx').finish(0);
+    make('/dev/servers').finish(201);
+    make('/assets/main/1.json').finish(200);
+    assert.equal(b.count('XHR_WATCH'), 3, 'find_phone/reconnect/sync_xcx watched; servers and assets are not');
+    const watchMsgs = b.messages.filter(m => m.kind === 'XHR_WATCH').map(m => m.message);
+    assert.equal(watchMsgs.length, 3);
+    assert.match(watchMsgs[0], /^status=200 .*\/user\/find_phone$/);
+    assert.match(watchMsgs[1], /^status=500 .*\/user\/reconnect$/);
+    assert.match(watchMsgs[2], /^status=0 .*\/sync_xcx$/);
+  });
   await test('HTTP success alone never confirms socket or target server', () => {
     const b = boot(); ready(b); b.tick();
     const xhr = new b.XHR(); xhr.open('POST', '/user/enter'); xhr.finish(200); b.tick();
@@ -699,7 +729,7 @@ async function test(name, fn) { await fn(); passed++; console.log('PASS', name);
     assert.ok(source.includes('static let diagnosticVersion = "autoreturn6"'));
     assert.ok(source.includes('Coordinator.gameURL(dpr: dpr, autoReturn: true)'));
     for (const event of ['AUTO_WAIT', 'AUTO_SDK_LOGIN', 'AUTO_SERVER_REFRESH', 'AUTO_TIMEOUT', 'AUTO_SCENE', 'XHR_DONE',
-      'AUTO_ENTER_HTTP', 'AUTO_SOCKET', 'AUTO_SERVER_OBS', 'AUTO_SERVER_CONTEXT', 'AUTO_SERVER_MATCH', 'AUTO_OBSERVE_ERROR', 'AUTO_OBSERVE_DONE']) {
+      'XHR_WATCH', 'AUTO_ENTER_HTTP', 'AUTO_SOCKET', 'AUTO_SERVER_OBS', 'AUTO_SERVER_CONTEXT', 'AUTO_SERVER_MATCH', 'AUTO_OBSERVE_ERROR', 'AUTO_OBSERVE_DONE']) {
       assert.ok(source.includes('"' + event + '"'), event + ' allowed in native telemetry');
     }
     assert.ok(source.includes('blr-diag6-'));
