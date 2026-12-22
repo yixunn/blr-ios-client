@@ -211,7 +211,10 @@ final class Telemetry: ObservableObject {
             if kind == "AUTO_SDK_LOGIN" { autoReturnLabel = "认证中" }
             if kind == "AUTO_SERVER_REFRESH" { autoReturnLabel = "获取区服" }
             if kind == "AUTO_BLOCKED" { autoReturnLabel = "保留手动选择" }
-            if kind == "AUTO_TIMEOUT" { autoReturnLabel = "恢复超时" }
+            if kind == "AUTO_TIMEOUT" {
+                let inMain = (packet["message"] as? String) == "main connected; target server unverified"
+                autoReturnLabel = inMain ? "已进主场景，区服未核实" : "恢复超时"
+            }
             if kind == "AUTO_SCENE" { autoReturnLabel = "场景已切换" }
             if kind == "AUTO_SOCKET" && (packet["message"] as? String)?.contains("connected=true") == true { autoReturnLabel = "已连接待核服" }
             if kind == "AUTO_SERVER_MATCH" && (packet["message"] as? String)?.contains("match=true") == true { autoReturnLabel = "已核对历史服" }
@@ -523,7 +526,23 @@ enum GameDiagnosticProbe {
           var manager = cc && cc.assetManager;
           if (manager) { count('assets', manager.assets); count('files', manager.files); count('parsed', manager.parsed); }
         } catch (_) { result.error = 'unavailable'; }
-        // Counts only: do not enumerate assets, allocate contexts, force GC, or release game resources.
+        // Optional engine counters, not resident memory. Some builds never initialize tex.
+        try {
+          var renderer = cc && cc.renderer, device = renderer && renderer.device;
+          var stats = device && device._stats;
+          if (stats) {
+            function counter(key, label) {
+              try {
+                var value = stats[key];
+                if (Number.isSafeInteger(value) && value >= 0) result[label] = value;
+              } catch (_) {}
+            }
+            counter('tex', 'textureStat');
+            counter('vb', 'vertexBytes');
+            counter('ib', 'indexBytes');
+          }
+        } catch (_) {}
+        // Never enumerate assets, allocate contexts, force GC, or release game resources.
         return result;
       }
       window.__blrSample = function () {
@@ -752,6 +771,7 @@ enum GameAutoReturn {
               (actualServerId === targetServerId ? 'exact-id' : mergeConfirmed ? 'original-role-merge' : 'name-only') +
               ' scene=' + sceneName);
           }
+          return connected === true && sceneName === 'scenes_main';
         } catch (error) {
           var errorType = String(error && error.name || 'Error').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'Error';
           if (errorType !== lastObserverError) {
@@ -885,7 +905,14 @@ enum GameAutoReturn {
           report('AUTO_FALLBACK', 'submit saved server=' + targetServerId);
           if (readinessTimer !== null) clearTimeout(readinessTimer);
           observationTimer = setTimeout(function () {
-            if (!stopped) stop('AUTO_TIMEOUT', 'submitted; connection or target server not confirmed');
+            if (stopped) return;
+            var mainConnected = false;
+            try {
+              var director = window.cc && window.cc.director;
+              mainConnected = observeAfterSubmit(director && director.getScene());
+            } catch (_) { /* No fresh scene: keep the generic timeout. */ }
+            if (!stopped) stop('AUTO_TIMEOUT', mainConnected ? 'main connected; target server unverified' :
+              'submitted; connection or target server not confirmed');
           }, 60000);
           if (typeof window.__blrInstallEnterProbe === 'function') window.__blrInstallEnterProbe();
           var result = view.onLogin();

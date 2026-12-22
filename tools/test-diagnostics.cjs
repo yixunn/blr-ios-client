@@ -241,6 +241,20 @@ test('realm metadata is bounded, sanitizes arbitrary strings and never reads rol
     assert.equal(r.mergeType, type); assert.equal(r.mergeValue, expected);
   }
 });
+test('renderer byte counters are optional, isolated and sampled afresh', () => {
+  const stats = {tex: 134217728, vb: 0, ib: 512, extra: 'omit'};
+  const f = fixture({cocos: {renderer: {device: {_stats: stats}}, assetManager: {assets: {count: 42}}}});
+  const read = () => f.c.__blrSample().resources;
+  assert.deepEqual({...read()}, {assets: 42, textureStat: 134217728, vertexBytes: 0, indexBytes: 512});
+  stats.tex = 1024; assert.equal(read().textureStat, 1024);
+  for (const invalid of [null, NaN, Infinity, -1, 1.5, '123', 2 ** 53]) {
+    stats.tex = invalid; assert.equal(read().textureStat, undefined);
+  }
+  Object.defineProperty(stats, 'tex', {get() { throw Error('disposed'); }});
+  assert.equal(read().indexBytes, 512);
+  Object.defineProperty(f.c.cc, 'renderer', {get() { throw Error('not ready'); }});
+  assert.deepEqual({...read()}, {assets: 42});
+});
 test('resource observation reads counts only, with no cache mutation or enumeration', () => {
   const cache = new Proxy({count: 123}, {
     get(target, key) { assert.equal(key, 'count'); return target.count; },

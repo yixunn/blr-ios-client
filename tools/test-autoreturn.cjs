@@ -399,6 +399,19 @@ async function test(name, fn) { await fn(); passed++; console.log('PASS', name);
     assert.ok(b.messages.some(m => m.kind === 'AUTO_SOCKET' && m.message === 'unavailable'));
     assert.equal(b.count('AUTO_OBSERVE_DONE'), 0);
   });
+  await test('realm timeout reflects current socket even after a late disconnect', () => {
+    for (const connected of [true, false]) {
+      const b = boot(); ready(b); b.tick();
+      b.setScene('scenes_main');
+      b.gameLogic.default.ServerMgr.socket.connected = true;
+      b.gameModel.default.PlayerModel.playerInfo = { servid: 99 };
+      b.tick(); b.gameLogic.default.ServerMgr.socket.connected = connected;
+      b.runTimeout(60000);
+      assert.equal(b.count('AUTO_OBSERVE_DONE'), 0);
+      assert.equal(b.messages.find(m => m.kind === 'AUTO_TIMEOUT').message, connected ?
+        'main connected; target server unverified' : 'submitted; connection or target server not confirmed');
+    }
+  });
   await test('actual server mismatch remains explicit and observation times out', () => {
     const b = boot(); ready(b); b.tick();
     b.setScene('scenes_main');
