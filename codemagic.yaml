@@ -6,41 +6,54 @@ workflows:
     environment:
       xcode: latest
       cocoapods: default
+      node: 22.14.0
     scripts:
-      - name: Verify recovery behavior and embedded scripts
+      - name: Verify unchanged v6 recovery behavior and embedded scripts
+        script: |
+          set -eo pipefail
+          unset SOURCE_FILE
+          # Never reuse recovery reports or packages from a previous run.
+          mkdir build
+          node tools/verify-p0-build.cjs --preflight
+          xcrun swiftc -frontend -parse BLRiOSClient/GameWebView.swift
+          python3 tools/test-recovery.py --baseline-ref 4d69f54e47917acc14c1e2a8eb2b4621a06dcc06 --json-out build/recovery-tests.json
+          node tools/test-autoreturn.cjs | tee build/v6-auto.log
+          node --test --test-reporter=tap tools/test-diagnostics.cjs | tee build/v6-diag.log
+      - name: Verify P0 candidate and stage isolated iOS project
         script: |
           set -e
-          mkdir -p build
-          python3 tools/test-recovery.py --baseline-ref 4d69f54e47917acc14c1e2a8eb2b4621a06dcc06 --json-out build/recovery-tests.json
-          node tools/test-autoreturn.cjs
-          node tools/test-diagnostics.cjs
+          node tools/patch-p0-diagnostics.cjs --emit
+          xcrun swiftc -frontend -parse tools/GameWebView.p0.swift
+          python3 tools/test-recovery.py --source tools/GameWebView.p0.swift --baseline-ref 4d69f54e47917acc14c1e2a8eb2b4621a06dcc06 --json-out build/p0-recovery-tests.json
+          node tools/verify-p0-build.cjs --prepare
       - name: Build unsigned IPA
         script: |
-          set -e
+          set -eo pipefail
+          mkdir build/p0-derived build/p0-unverified
+          test "$(shasum -a 256 build/p0-project/BLRiOSClient/GameWebView.swift | cut -d ' ' -f 1)" = f6428b41160742c51fb33e9ebb7fc408cc45f0aff1054d7e6c5fae2bad741172
           xcodebuild \
-            -project BLRiOSClient.xcodeproj \
+            -project build/p0-project/BLRiOSClient.xcodeproj \
             -scheme BLRiOSClient \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath DerivedData \
+            -derivedDataPath build/p0-derived \
             CODE_SIGNING_ALLOWED=NO \
             ENABLE_DEBUG_DYLIB=NO \
             SWIFT_ENABLE_DEBUG_DYLIB=NO \
             build
-          APP_PATH=$(find DerivedData/Build/Products/Release-iphoneos -type d -name BLRiOSClient.app -print -quit)
-          if [ -z "$APP_PATH" ]; then
-            echo "BLRiOSClient.app not found"
-            exit 1
-          fi
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/BLRiOSClient.app
-          cd build
-          zip -qr BLRiOSClient.ipa Payload
-          ls -lh BLRiOSClient.ipa
+          APP_PATH=build/p0-derived/Build/Products/Release-iphoneos/BLRiOSClient.app
+          test -f "$APP_PATH/BLRiOSClient"
+          mkdir build/p0-unverified/Payload
+          cp -R "$APP_PATH" build/p0-unverified/Payload/BLRiOSClient.app
+          (cd build/p0-unverified && zip -qr archive.zip Payload)
+          node tools/verify-p0-build.cjs --package
+          test -s build/BLRiOSClient.ipa
     artifacts:
       - build/BLRiOSClient.ipa
       - build/recovery-tests.json
+      - build/p0-recovery-tests.json
+      - build/p0-checks.json
     publishing:
       email:
         recipients:
